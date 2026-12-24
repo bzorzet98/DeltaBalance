@@ -27,24 +27,19 @@ snapshot y para calcular en vivo:
   a esa fecha. Los dos tabs nunca se mezclan (la misma persona puede
   deberte algo y vos deberle otra cosa). La persona se normaliza
   (utils/personas.py): "Noe" y "NOE" son la misma fila.
-- compartidos_mensuales, por (hogar, pagador, moneda): el
-  monto_pendiente_minor ACTUAL de los gastos 'pendiente' con fecha <=
-  último día del mes, tal como está guardado (su signo lo interpreta la
-  UI según quién pagó). gastos_compartidos no tiene moneda: sale del
-  origen (la transacción, la compra en cuotas, o la compra de la cuota).
-  Un gasto cuyo origen ya no existe se saltea (se cuenta en el mensaje).
+- compartidos_mensuales, por (hogar, pagador, moneda): SUM(monto_adeudado_minor)
+  — ya con signo — de las filas de gastos_compartidos con fecha <= último
+  día del mes (gastos y pagos manuales; su signo lo interpreta la UI según
+  quién pagó), con la moneda_codigo de cada fila. Igual que deudas desde el
+  schema v5 (docs/DATA_MODEL_DECISIONS.md sección 41).
 
-Rango: desde el primer mes con datos (transacciones, filas de deudas o
-gastos pendientes) hasta el mes anterior al actual.
+Rango: desde el primer mes con datos (transacciones, filas de deudas o de
+gastos compartidos) hasta el mes anterior al actual.
 
-Límite conocido (consecuencia de la regla pedida para compartidos): usan el
-pendiente de HOY. Un pago registrado hoy sobre un gasto viejo cambia lo que
-"debería" decir un snapshot ya guardado, que queda desactualizado hasta el
-próximo recálculo (botón ↻ de las pantallas). Deudas ya no tiene ese
-problema: un pago es una fila con su propia fecha, así que un mes cerrado
-solo cambia si se carga, edita o borra una fila con fecha de ese mes —
-igual que los saldos con una transacción de un mes ya cerrado
-(recalcular_desde() de ese mes).
+Deudas y compartidos son libros de movimientos: un pago es una fila con
+su propia fecha, así que un mes cerrado solo cambia si se carga, edita o
+borra una fila con fecha de ese mes — igual que los saldos con una
+transacción de un mes ya cerrado (recalcular_desde() de ese mes).
 
 Lecturas de "saldo anterior" (get_saldo_anterior_* por clave, y
 get_saldos_anteriores_* de a muchos para las pantallas): el snapshot del
@@ -68,9 +63,7 @@ from typing import Any, Callable, Optional
 
 from db.database import DatabaseManager
 from repositories.compartidos_mensuales_repository import CompartidosMensualesRepository
-from repositories.compras_cuotas_repository import ComprasCuotasRepository
 from repositories.cuentas_repository import CuentasRepository
-from repositories.cuotas_credito_repository import CuotasCreditoRepository
 from repositories.deudas_mensuales_repository import DeudasMensualesRepository
 from repositories.deudas_repository import TABS, DeudasRepository
 from repositories.gastos_compartidos_repository import GastosCompartidosRepository
@@ -128,8 +121,6 @@ class SnapshotsService:
         self._transacciones_repo = TransaccionesRepository(db)
         self._deudas_fuente_repo = DeudasRepository(db)
         self._gastos_repo = GastosCompartidosRepository(db)
-        self._compras_repo = ComprasCuotasRepository(db)
-        self._cuotas_repo = CuotasCreditoRepository(db)
 
     # ----------------------------------------------------------
     # PERÍODOS
@@ -235,44 +226,17 @@ class SnapshotsService:
             if d["fecha"] <= fecha_hasta
         ]
 
-    def _moneda_de_origen(self, origen_tipo: str, origen_id: str, cache: dict) -> Optional[str]:
-        """moneda_codigo del origen de un gasto compartido (gastos_compartidos no tiene moneda propia), o None."""
-        clave = (origen_tipo, origen_id)
-        if clave not in cache:
-            fila = None
-            if origen_tipo == "transaccion":
-                fila = self._transacciones_repo.obtener_por_id(origen_id, incluir_eliminadas=True)
-            elif origen_tipo == "compra_cuotas":
-                fila = self._compras_repo.obtener_por_id(origen_id)
-            elif origen_tipo == "cuota_credito":
-                cuota = self._cuotas_repo.obtener_por_id(origen_id)
-                fila = self._compras_repo.obtener_por_id(cuota["compra_id"]) if cuota is not None else None
-            cache[clave] = fila["moneda_codigo"] if fila is not None else None
-        return cache[clave]
-
-    def _gastos_pendientes(self, fecha_hasta: str, hogar_id: Optional[str] = None) -> tuple[list[dict], int]:
+    def _filas_compartidos(self, fecha_hasta: str, hogar_id: Optional[str] = None) -> list[dict]:
         """
-        Gastos 'pendiente' con fecha <= fecha_hasta, de un hogar o de todos
-        (hogar_id=None: QueryBuilder.where() saltea un filtro None), cada
-        uno con su moneda_codigo de origen. Devuelve también cuántos se
-        saltearon por no encontrar el origen.
+        Todas las filas de gastos_compartidos (gastos y pagos manuales) con
+        fecha <= fecha_hasta, de un hogar o de todos (hogar_id=None:
+        QueryBuilder.where() saltea un filtro None), cada una con su
+        moneda_codigo.
         """
-        gastos = self._paginado(lambda pagina: self._gastos_repo.listar(
-            hogar_id=hogar_id, estado="pendiente", pagina=pagina, por_pagina=LOTE_LECTURA,
+        filas = self._paginado(lambda pagina: self._gastos_repo.listar(
+            hogar_id=hogar_id, pagina=pagina, por_pagina=LOTE_LECTURA,
         ))
-        cache: dict = {}
-        con_moneda: list[dict] = []
-        sin_moneda = 0
-        for gasto in gastos:
-            if gasto["fecha"] > fecha_hasta:
-                continue
-            moneda_codigo = self._moneda_de_origen(gasto["origen_tipo"], gasto["origen_id"], cache)
-            if moneda_codigo is None:
-                sin_moneda += 1
-                continue
-            gasto["moneda_codigo"] = moneda_codigo
-            con_moneda.append(gasto)
-        return con_moneda, sin_moneda
+        return [fila for fila in filas if fila["fecha"] <= fecha_hasta]
 
     # ----------------------------------------------------------
     # CÁLCULO (el mismo para snapshots y en vivo)
@@ -341,8 +305,9 @@ class SnapshotsService:
     def _pendientes_compartidos(
         self, meses: list[Periodo], gastos: list[dict], clave: Callable[[dict], tuple],
     ) -> dict[Periodo, dict[tuple, int]]:
+        # monto_adeudado_minor ya tiene signo (un pago es una fila más): se suma tal cual, como en deudas.
         return self._acumulado_por_mes(
-            meses, gastos, clave=clave, monto=lambda g: g["monto_pendiente_minor"], fecha=lambda g: g["fecha"],
+            meses, gastos, clave=clave, monto=lambda g: g["monto_adeudado_minor"], fecha=lambda g: g["fecha"],
         )
 
     # ----------------------------------------------------------
@@ -378,7 +343,7 @@ class SnapshotsService:
         iniciales = self._saldos_iniciales()
         transacciones = self._transacciones(fecha_hasta=fin)
         deudas = self._filas_deuda(fecha_hasta=fin)
-        gastos, sin_moneda = self._gastos_pendientes(fecha_hasta=fin)
+        gastos = self._filas_compartidos(fecha_hasta=fin)
 
         fechas = (
             [t["fecha"] for t in transacciones] + [d["fecha"] for d in deudas] + [g["fecha"] for g in gastos]
@@ -417,8 +382,6 @@ class SnapshotsService:
             )
         else:
             mensaje = "No hay meses cerrados con datos para calcular."
-        if sin_moneda:
-            mensaje += f" {sin_moneda} gasto(s) compartido(s) sin origen encontrado (sin moneda): salteados."
         return SnapshotResult(success=True, meses_calculados=len(meses), tiempo_segundos=tiempo, message=mensaje)
 
     # ----------------------------------------------------------
@@ -576,7 +539,7 @@ class SnapshotsService:
         return dict(netos)
 
     def _compartidos_en_vivo(self, hogar_id: str, periodo: Periodo) -> dict[tuple, int]:
-        gastos, _ = self._gastos_pendientes(fecha_hasta=self._fin_de_mes(periodo), hogar_id=hogar_id)
+        gastos = self._filas_compartidos(fecha_hasta=self._fin_de_mes(periodo), hogar_id=hogar_id)
         return self._pendientes_compartidos(
             [periodo], gastos, clave=lambda g: (g["pagador"], g["moneda_codigo"]),
         )[periodo]

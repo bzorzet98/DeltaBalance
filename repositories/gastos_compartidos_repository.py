@@ -28,13 +28,12 @@ db/schema.sql arriba de esa columna y docs/DATA_MODEL_DECISIONS.md sección
 es el propio pagador quien termina debiendo. Este repositorio NO valida
 signo en ningún método — persiste y devuelve el valor tal cual.
 
-monto_pendiente_minor (Tarea 9, Parte A — docs/PROXIMOS_PASOS.md): columna
-agregada vía db/schema_migrations.py, no acá en el CREATE TABLE (misma
-razón que el resto de las columnas de esa lista). crear() la inicializa
-igual a monto_adeudado_minor; actualizar_monto_pendiente() es el único
-punto que la modifica después, y lo hace ya con el valor calculado por
-SharedExpensesService.aplicar_pago() / update_shared_expense() — este
-repositorio nunca resta ni decide el nuevo estado.
+Schema v5 (docs/DATA_MODEL_DECISIONS.md sección 41): libro de movimientos,
+igual que `deudas`. Un pago (o cualquier ajuste) es una fila más, cargada a
+mano con su signo: origen_tipo = ORIGEN_MANUAL, origen_id y categoria_id
+NULL. Ninguna fila apunta a otra. Cada fila tiene su moneda_codigo. Ya no
+hay `estado` ni `monto_pendiente_minor`: el saldo es SUM(monto_adeudado_minor)
+(vw_saldo_neto_hogar por hogar; por pagador y moneda en los reportes).
 """
 
 import sqlite3
@@ -49,6 +48,10 @@ from repositories._sentinels import NO_CAMBIAR
 # (VENTANA_DUPLICADO_SEGUNDOS / TransaccionDuplicadaError) — chequeo de
 # seguridad contra doble-click/doble-Enter, no una regla de negocio.
 VENTANA_DUPLICADO_SEGUNDOS = 5
+
+# origen_tipo de una fila cargada a mano (un pago, un ajuste): sin origen
+# (DEFAULT y CHECK de gastos_compartidos.origen_tipo).
+ORIGEN_MANUAL = "manual"
 
 
 class GastoCompartidoRecienDuplicadoError(Exception):
@@ -102,8 +105,9 @@ class GastosCompartidosRepository:
         hogar_id: str,
         pagador: str,
         origen_tipo: str,
-        origen_id: str,
-        categoria_id: str,
+        origen_id: Optional[str],
+        categoria_id: Optional[str],
+        moneda_codigo: str,
         monto_base_minor: int,
         coeficiente_deuda: float,
         monto_adeudado_minor: int,
@@ -112,17 +116,13 @@ class GastosCompartidosRepository:
         conn: Optional[sqlite3.Connection] = None,
     ) -> str:
         """
-        Inserta un gasto compartido y devuelve su id (UUID,
-        repositories/_ids.py). estado arranca en 'pendiente'
-        (default de columna). monto_pendiente_minor arranca igual a
-        monto_adeudado_minor (mismo signo) — nada se pagó todavía (Tarea 9,
-        Parte A: mecanismo de pago parcial, espejo de
-        deudas.monto_pendiente_minor).
+        Inserta una fila (un gasto con su origen, o una fila manual —
+        origen_tipo = ORIGEN_MANUAL, origen_id/categoria_id None) y devuelve
+        su id (UUID, repositories/_ids.py).
 
         monto_adeudado_minor PUEDE ser NEGATIVO (ver docstring del
         módulo) — no se valida signo acá, se persiste tal cual lo que
-        recibe. monto_pendiente_minor hereda el mismo signo por la misma
-        razón.
+        recibe.
 
         Antes del INSERT, rechaza la operación con
         GastoCompartidoRecienDuplicadoError si ya existe un gasto con el
@@ -152,15 +152,15 @@ class GastosCompartidosRepository:
         gasto_id = nuevo_id()
         sql = """
             INSERT INTO gastos_compartidos
-                (id, hogar_id, pagador, origen_tipo, origen_id, categoria_id,
+                (id, hogar_id, pagador, origen_tipo, origen_id, categoria_id, moneda_codigo,
                  monto_base_minor, coeficiente_deuda, monto_adeudado_minor,
-                 monto_pendiente_minor, fecha, descripcion)
+                 fecha, descripcion)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         params = (
-            gasto_id, hogar_id, pagador, origen_tipo, origen_id, categoria_id,
+            gasto_id, hogar_id, pagador, origen_tipo, origen_id, categoria_id, moneda_codigo,
             monto_base_minor, coeficiente_deuda, monto_adeudado_minor,
-            monto_adeudado_minor, fecha, descripcion,
+            fecha, descripcion,
         )
         if conn is not None:
             conn.execute(sql, params)
@@ -182,10 +182,9 @@ class GastosCompartidosRepository:
     def obtener_enriquecida(self, gasto_id: str) -> Optional[sqlite3.Row]:
         """
         Igual que obtener_por_id(), pero con el shape enriquecido:
-        columnas propias más category_name/categoria_principal vía JOIN a
-        categorias — mismo criterio que TransaccionesRepository/
-        ComprasCuotasRepository. Sin JOIN a monedas/cuentas: esta tabla no
-        tiene moneda_codigo ni cuenta_id (ver schema).
+        columnas propias más category_name/categoria_principal vía LEFT JOIN
+        a categorias (NULL en una fila manual) — mismo criterio que
+        TransaccionesRepository/ComprasCuotasRepository.
         """
         return (
             QueryBuilder("gastos_compartidos gc", include_deleted=True)
@@ -194,7 +193,7 @@ class GastosCompartidosRepository:
                 "cat.subcategoria AS category_name",
                 "cat.categoria_principal",
             )
-            .join("categorias cat", "cat.id = gc.categoria_id")
+            .left_join("categorias cat", "cat.id = gc.categoria_id")
             .where("gc.id", gasto_id)
             .ejecutar_uno(self._db.conn)
         )
@@ -202,7 +201,6 @@ class GastosCompartidosRepository:
     def listar(
         self,
         hogar_id: str,
-        estado: Optional[str] = None,
         origen_tipo: Optional[str] = None,
         pagador: Optional[str] = None,
         pagina: int = 1,
@@ -212,7 +210,6 @@ class GastosCompartidosRepository:
         return (
             QueryBuilder("gastos_compartidos", include_deleted=True)
             .where("hogar_id", hogar_id)
-            .where("estado", estado)
             .where("origen_tipo", origen_tipo)
             .where("pagador", pagador)
             .order("fecha", "DESC")
@@ -223,27 +220,35 @@ class GastosCompartidosRepository:
     def listar_enriquecida(
         self,
         hogar_id: str,
-        estado: Optional[str] = None,
         origen_tipo: Optional[str] = None,
         pagador: Optional[str] = None,
-        pagina: int = 1,
-        por_pagina: int = 50,
+        fecha_desde: Optional[str] = None,
+        fecha_hasta: Optional[str] = None,
     ) -> list[sqlite3.Row]:
-        """Misma firma de filtros y paginación que listar(), con el shape enriquecido de obtener_enriquecida()."""
+        """
+        TODAS las filas del hogar que cumplen los filtros (sin paginar), la
+        más nueva primero, con el shape de obtener_enriquecida() más la
+        moneda (currency_code, currency_symbol, decimales). fecha_desde /
+        fecha_hasta ('YYYY-MM-DD') son inclusivas.
+        """
         return (
             QueryBuilder("gastos_compartidos gc", include_deleted=True)
             .select(
                 "gc.*",
                 "cat.subcategoria AS category_name",
                 "cat.categoria_principal",
+                "m.codigo AS currency_code",
+                "m.simbolo AS currency_symbol",
+                "m.decimales",
             )
-            .join("categorias cat", "cat.id = gc.categoria_id")
+            .join("monedas m", "m.codigo = gc.moneda_codigo")
+            .left_join("categorias cat", "cat.id = gc.categoria_id")
             .where("gc.hogar_id", hogar_id)
-            .where("gc.estado", estado)
             .where("gc.origen_tipo", origen_tipo)
             .where("gc.pagador", pagador)
+            .where("gc.fecha", fecha_desde, ">=")
+            .where("gc.fecha", fecha_hasta, "<=")
             .order("gc.fecha", "DESC")
-            .paginar(pagina, por_pagina)
             .ejecutar(self._db.conn)
         )
 
@@ -272,6 +277,7 @@ class GastosCompartidosRepository:
         monto_base_minor: Any = NO_CAMBIAR,
         coeficiente_deuda: Any = NO_CAMBIAR,
         monto_adeudado_minor: Any = NO_CAMBIAR,
+        moneda_codigo: Any = NO_CAMBIAR,
         conn: Optional[sqlite3.Connection] = None,
     ) -> bool:
         """
@@ -282,9 +288,7 @@ class GastosCompartidosRepository:
         No calcula monto_adeudado_minor a partir de monto_base_minor/
         coeficiente_deuda ni decide si el gasto se puede editar — ambas
         cosas vienen resueltas por SharedExpensesService.
-        update_shared_expense(). monto_pendiente_minor y estado NO están
-        acá a propósito: siguen modificándose únicamente por
-        actualizar_monto_pendiente() (ver docstring del módulo).
+        update_shared_expense().
         """
         campos, valores = [], []
         if descripcion          is not NO_CAMBIAR: campos.append("descripcion = ?");          valores.append(descripcion)
@@ -292,6 +296,7 @@ class GastosCompartidosRepository:
         if monto_base_minor     is not NO_CAMBIAR: campos.append("monto_base_minor = ?");     valores.append(monto_base_minor)
         if coeficiente_deuda    is not NO_CAMBIAR: campos.append("coeficiente_deuda = ?");    valores.append(coeficiente_deuda)
         if monto_adeudado_minor is not NO_CAMBIAR: campos.append("monto_adeudado_minor = ?"); valores.append(monto_adeudado_minor)
+        if moneda_codigo        is not NO_CAMBIAR: campos.append("moneda_codigo = ?");        valores.append(moneda_codigo)
         if not campos:
             return False
         valores.append(gasto_id)
@@ -302,53 +307,14 @@ class GastosCompartidosRepository:
             self._db.execute(sql, tuple(valores))
         return True
 
-    def marcar_saldado(self, gasto_id: str, conn: Optional[sqlite3.Connection] = None) -> None:
-        """Transición estado: 'pendiente' -> 'saldado'. Sin validar el estado previo (trabajo del futuro service)."""
-        sql = "UPDATE gastos_compartidos SET estado = 'saldado' WHERE id = ?;"
-        params = (gasto_id,)
-        if conn is not None:
-            conn.execute(sql, params)
-            return
-        self._db.execute(sql, params)
-
-    def actualizar_monto_pendiente(
-        self,
-        gasto_id: str,
-        nuevo_monto_pendiente_minor: int,
-        nuevo_estado: str,
-        conn: Optional[sqlite3.Connection] = None,
-    ) -> None:
-        """
-        Actualiza monto_pendiente_minor y estado en un solo UPDATE (Tarea 9,
-        Parte A). El valor nuevo y la decisión de si el estado pasa a
-        'saldado' ya vienen calculados por quien llama
-        (SharedExpensesService.aplicar_pago()) — este repositorio no resta
-        ni decide nada, igual que DeudasRepository.registrar_pago() con sus
-        parámetros nuevo_monto_pendiente_minor/nuevo_estado.
-
-        Acepta `conn` opcional para participar de una transacción externa
-        junto con GastoCompartidoPagosRepository.crear() — ver docstring de
-        aplicar_pago() para el detalle de la atomicidad entre ambos
-        repositorios.
-        """
-        sql = "UPDATE gastos_compartidos SET monto_pendiente_minor = ?, estado = ? WHERE id = ?;"
-        params = (nuevo_monto_pendiente_minor, nuevo_estado, gasto_id)
-        if conn is not None:
-            conn.execute(sql, params)
-            return
-        self._db.execute(sql, params)
-
     # ----------------------------------------------------------
     # ELIMINAR
     # ----------------------------------------------------------
 
     def eliminar(self, gasto_id: str, conn: Optional[sqlite3.Connection] = None) -> None:
         """
-        DELETE físico del gasto compartido (Tarea 9, Parte B — ventana de
-        corrección temprana, CLAUDE.md §4). No valida si tiene pagos
-        asociados en gasto_compartido_pagos — esa es responsabilidad de
-        SharedExpensesService.delete_shared_expense() (regla de negocio, no
-        de este repositorio).
+        DELETE físico de la fila (Tarea 9, Parte B). Ninguna otra fila
+        depende de ella (schema v5: los pagos son filas sueltas).
         """
         sql = "DELETE FROM gastos_compartidos WHERE id = ?;"
         if conn is not None:
@@ -362,12 +328,11 @@ class GastosCompartidosRepository:
 
     def obtener_saldo_neto(self, hogar_id: str) -> int:
         """
-        Consulta vw_saldo_neto_hogar (SUM(monto_pendiente_minor) — no
-        monto_adeudado_minor, cambiado en Tarea 9 Parte A corrección
-        posterior, ver comentario de la vista en db/schema.sql — de los
-        gastos 'pendiente' de ese hogar). Devuelve 0 si el hogar no tiene
-        ningún gasto compartido pendiente (la vista no genera fila para un
-        hogar_id sin filas que agrupar).
+        Consulta vw_saldo_neto_hogar: SUM(monto_adeudado_minor) de todas
+        las filas del hogar — los pagos son filas con su signo, así que ya
+        están descontados (schema v5). Devuelve 0 si el hogar no tiene
+        ninguna fila (la vista no genera fila para un hogar_id sin filas
+        que agrupar).
         """
         fila = self._db.fetchone(
             "SELECT saldo_neto_minor FROM vw_saldo_neto_hogar WHERE hogar_id = ?;",

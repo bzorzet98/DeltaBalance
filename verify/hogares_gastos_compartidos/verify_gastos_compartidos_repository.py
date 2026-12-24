@@ -4,9 +4,9 @@ verify/hogares_gastos_compartidos/verify_gastos_compartidos_repository.py
 Verifica GastosCompartidosRepository
 (repositories/gastos_compartidos_repository.py): crear()/obtener_por_id()/
 obtener_enriquecida() (JOIN a categorias), listar()/listar_enriquecida()
-con filtros cruzados (hogar_id, estado, origen_tipo, pagador),
-marcar_saldado() (transición pendiente->saldado), actualizar() con el
-sentinel NO_CAMBIAR (único campo editable: descripcion), atomicidad real
+con filtros cruzados (hogar_id, origen_tipo, pagador), filas manuales
+(schema v5: origen_tipo = ORIGEN_MANUAL, sin origen ni categoría — un pago
+es una de estas), actualizar() con el sentinel NO_CAMBIAR, atomicidad real
 de crear() con conn+rollback, y los tres casos explícitamente pedidos:
 
   - monto_adeudado_minor NEGATIVO se persiste y se lee tal cual, sin que
@@ -15,8 +15,8 @@ de crear() con conn+rollback, y los tres casos explícitamente pedidos:
     puede superar su monto e invertir la deuda).
   - obtener_saldo_neto() con varios gastos_compartidos de signos mixtos
     sobre el mismo hogar_id, confirmando que vw_saldo_neto_hogar suma
-    correctamente el neto (incluye un cambio de signo del total al marcar
-    saldado el gasto más grande).
+    correctamente el neto de TODAS las filas, pagos incluidos (y se
+    recalcula al agregar otro pago).
   - listar_por_origen() encuentra el gasto correcto por
     origen_tipo+origen_id y no lo confunde con otro que comparte el mismo
     origen_id pero un origen_tipo distinto.
@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from verify._dummy_db import crear_dummy_db
 from db.database import DatabaseManager
 from repositories.hogares_repository import HogaresRepository
-from repositories.gastos_compartidos_repository import GastosCompartidosRepository
+from repositories.gastos_compartidos_repository import ORIGEN_MANUAL, GastosCompartidosRepository
 
 
 def main() -> None:
@@ -68,18 +68,19 @@ def main() -> None:
     # ============================================================
     print("--- crear() / obtener_por_id() ---")
     gasto_1 = repo.crear(
-        hogar_id=hogar_1, pagador="bruno", origen_tipo="transaccion", origen_id=101,
+        hogar_id=hogar_1, pagador="bruno", origen_tipo="transaccion", origen_id="101", moneda_codigo="ARS",
         categoria_id=cat_1["id"], monto_base_minor=10000, coeficiente_deuda=50.0,
         monto_adeudado_minor=5000, fecha="2026-01-05", descripcion="Super del mes",
     )
-    caso("crear() devuelve un id numérico", True, isinstance(gasto_1, int))
+    caso("crear() devuelve un id UUID (texto)", True, isinstance(gasto_1, str) and len(gasto_1) == 36)
 
     fila_1 = repo.obtener_por_id(gasto_1)
     caso("crear() persiste pagador", "bruno", fila_1["pagador"])
-    caso("crear() persiste origen_tipo/origen_id", True, fila_1["origen_tipo"] == "transaccion" and fila_1["origen_id"] == 101)
+    caso("crear() persiste origen_tipo/origen_id", True, fila_1["origen_tipo"] == "transaccion" and fila_1["origen_id"] == "101")
     caso("crear() persiste monto_base_minor", 10000, fila_1["monto_base_minor"])
     caso("crear() persiste coeficiente_deuda", 50.0, fila_1["coeficiente_deuda"])
-    caso("crear() deja estado='pendiente' por default de columna", "pendiente", fila_1["estado"])
+    caso("schema v5: la fila ya no tiene columna estado ni monto_pendiente_minor", (False, False),
+         ("estado" in fila_1.keys(), "monto_pendiente_minor" in fila_1.keys()))
     caso("obtener_por_id() de un id inexistente devuelve None", None, repo.obtener_por_id(999999))
 
     print("\n--- obtener_enriquecida() — JOIN a categorias ---")
@@ -93,7 +94,7 @@ def main() -> None:
     # ============================================================
     print("\n--- monto_adeudado_minor negativo se persiste tal cual ---")
     gasto_2 = repo.crear(
-        hogar_id=hogar_1, pagador="martina", origen_tipo="compra_cuotas", origen_id=202,
+        hogar_id=hogar_1, pagador="martina", origen_tipo="compra_cuotas", origen_id="202", moneda_codigo="ARS",
         categoria_id=cat_1["id"], monto_base_minor=8000, coeficiente_deuda=50.0,
         monto_adeudado_minor=-1500, fecha="2026-01-10", descripcion="Reintegro invierte la deuda",
     )
@@ -101,12 +102,12 @@ def main() -> None:
     caso("obtener_enriquecida() también trae el negativo intacto", -1500, repo.obtener_enriquecida(gasto_2)["monto_adeudado_minor"])
 
     gasto_3 = repo.crear(
-        hogar_id=hogar_1, pagador="bruno", origen_tipo="cuota_credito", origen_id=303,
+        hogar_id=hogar_1, pagador="bruno", origen_tipo="cuota_credito", origen_id="303", moneda_codigo="ARS",
         categoria_id=cat_2["id"], monto_base_minor=3000, coeficiente_deuda=30.0,
         monto_adeudado_minor=900, fecha="2026-01-15",
     )
     gasto_4 = repo.crear(
-        hogar_id=hogar_1, pagador="martina", origen_tipo="transaccion", origen_id=202,
+        hogar_id=hogar_1, pagador="martina", origen_tipo="transaccion", origen_id="202", moneda_codigo="ARS",
         categoria_id=cat_2["id"], monto_base_minor=1000, coeficiente_deuda=50.0,
         monto_adeudado_minor=500, fecha="2026-01-20",
     )
@@ -137,20 +138,28 @@ def main() -> None:
     )
 
     # ============================================================
-    # marcar_saldado() — pendiente -> saldado
+    # Filas manuales (schema v5): un pago es una fila suelta
     # ============================================================
-    print("\n--- marcar_saldado() ---")
-    repo.marcar_saldado(gasto_1)
-    caso("marcar_saldado() cambia el estado a 'saldado'", "saldado", repo.obtener_por_id(gasto_1)["estado"])
-
-    solo_pendientes = repo.listar(hogar_1, estado="pendiente")
-    caso("listar(estado='pendiente') ya no incluye gasto_1", False, gasto_1 in [x["id"] for x in solo_pendientes])
-
-    solo_saldados = repo.listar(hogar_1, estado="saldado")
-    caso("listar(estado='saldado') trae exactamente gasto_1", [gasto_1], [x["id"] for x in solo_saldados])
+    # El repositorio no arma el pago (eso es SharedExpensesService.
+    # add_manual_entry()); acá se inserta a mano con crear().
+    print("\n--- filas manuales — sin origen ni categoría ---")
+    pago_1 = repo.crear(
+        hogar_id=hogar_1, pagador="bruno", origen_tipo=ORIGEN_MANUAL, origen_id=None,
+        categoria_id=None, moneda_codigo="ARS", monto_base_minor=-5000, coeficiente_deuda=100,
+        monto_adeudado_minor=-5000, fecha="2026-01-25",
+    )
+    fila_pago = repo.obtener_por_id(pago_1)
+    caso("la fila manual se guarda sin origen ni categoría, con su signo", (ORIGEN_MANUAL, None, None, -5000),
+         (fila_pago["origen_tipo"], fila_pago["origen_id"], fila_pago["categoria_id"], fila_pago["monto_adeudado_minor"]))
+    caso("el gasto no cambia por el pago (sigue en 5000)", 5000, repo.obtener_por_id(gasto_1)["monto_adeudado_minor"])
+    caso("listar(origen_tipo=ORIGEN_MANUAL) trae exactamente la fila manual",
+         [pago_1], [x["id"] for x in repo.listar(hogar_1, origen_tipo=ORIGEN_MANUAL)])
+    manual_enriquecida = next((x for x in repo.listar_enriquecida(hogar_1) if x["id"] == pago_1), None)
+    caso("listar_enriquecida() incluye la fila manual aunque no tenga categoría (LEFT JOIN)", (True, None),
+         (manual_enriquecida is not None, manual_enriquecida["category_name"] if manual_enriquecida else "AUSENTE"))
 
     # ============================================================
-    # actualizar() — sentinel NO_CAMBIAR, único campo editable: descripcion
+    # actualizar() — sentinel NO_CAMBIAR
     # ============================================================
     print("\n--- actualizar() — sentinel NO_CAMBIAR ---")
     resultado = repo.actualizar(gasto_2, descripcion="Descripción corregida")
@@ -170,20 +179,24 @@ def main() -> None:
     # obtener_saldo_neto() — signos mixtos, vw_saldo_neto_hogar
     # ============================================================
     print("\n--- obtener_saldo_neto() — signos mixtos ---")
-    # Pendientes de hogar_1 en este punto: gasto_2 (-1500), gasto_3 (900), gasto_4 (500)
-    # gasto_1 ya está 'saldado' y la vista solo suma estado='pendiente'.
+    # La vista suma monto_adeudado_minor de TODAS las filas del hogar (pagos
+    # incluidos): gasto_1 (5000) + su pago (-5000) + gasto_2 (-1500) +
+    # gasto_3 (900) + gasto_4 (500).
     caso(
-        "obtener_saldo_neto(hogar_1) suma correctamente signos mixtos (-1500 + 900 + 500 = -100)",
+        "obtener_saldo_neto(hogar_1) suma correctamente signos mixtos y pagos (5000 - 5000 - 1500 + 900 + 500 = -100)",
         -100,
         repo.obtener_saldo_neto(hogar_1),
     )
     caso("obtener_saldo_neto(hogar_2) devuelve 0 (sin ningún gasto)", 0, repo.obtener_saldo_neto(hogar_2))
 
-    # Ahora saldamos el gasto positivo más grande (gasto_3, 900) para confirmar
-    # que la vista se recalcula dinámicamente y no queda un valor cacheado.
-    repo.marcar_saldado(gasto_3)
+    # Otro pago (900) para confirmar que la vista se recalcula dinámicamente.
+    repo.crear(
+        hogar_id=hogar_1, pagador="bruno", origen_tipo=ORIGEN_MANUAL, origen_id=None,
+        categoria_id=None, moneda_codigo="ARS", monto_base_minor=-900, coeficiente_deuda=100,
+        monto_adeudado_minor=-900, fecha="2026-01-26",
+    )
     caso(
-        "tras marcar_saldado(gasto_3): obtener_saldo_neto(hogar_1) recalcula (-1500 + 500 = -1000)",
+        "tras otra fila manual de -900: obtener_saldo_neto(hogar_1) recalcula (-100 - 900 = -1000)",
         -1000,
         repo.obtener_saldo_neto(hogar_1),
     )
@@ -194,17 +207,17 @@ def main() -> None:
     print("\n--- listar_por_origen() ---")
     # gasto_2: origen_tipo='compra_cuotas', origen_id=202
     # gasto_4: origen_tipo='transaccion',   origen_id=202  (mismo id, tipo distinto)
-    por_origen_compra = repo.listar_por_origen("compra_cuotas", 202)
+    por_origen_compra = repo.listar_por_origen("compra_cuotas", "202")
     caso("listar_por_origen('compra_cuotas', 202) trae exactamente gasto_2", [gasto_2], [x["id"] for x in por_origen_compra])
 
-    por_origen_transaccion = repo.listar_por_origen("transaccion", 202)
+    por_origen_transaccion = repo.listar_por_origen("transaccion", "202")
     caso(
         "listar_por_origen('transaccion', 202) trae exactamente gasto_4, no confunde con gasto_2 (mismo origen_id, distinto origen_tipo)",
         [gasto_4],
         [x["id"] for x in por_origen_transaccion],
     )
 
-    caso("listar_por_origen() de un origen sin ningún gasto asociado devuelve lista vacía", [], repo.listar_por_origen("transaccion", 999999))
+    caso("listar_por_origen() de un origen sin ningún gasto asociado devuelve lista vacía", [], repo.listar_por_origen("transaccion", "999999"))
 
     # ============================================================
     # crear(conn=...) — atomicidad real, con éxito y con rollback
@@ -212,7 +225,7 @@ def main() -> None:
     print("\n--- crear(conn=...) — participa de una transacción externa (éxito) ---")
     with manager.transaction():
         gasto_5 = repo.crear(
-            hogar_id=hogar_1, pagador="bruno", origen_tipo="transaccion", origen_id=505,
+            hogar_id=hogar_1, pagador="bruno", origen_tipo="transaccion", origen_id="505", moneda_codigo="ARS",
             categoria_id=cat_1["id"], monto_base_minor=2000, coeficiente_deuda=50.0,
             monto_adeudado_minor=1000, fecha="2026-02-01", conn=conn_externo,
         )
@@ -223,7 +236,7 @@ def main() -> None:
     try:
         with manager.transaction():
             repo.crear(
-                hogar_id=hogar_1, pagador="martina", origen_tipo="transaccion", origen_id=606,
+                hogar_id=hogar_1, pagador="martina", origen_tipo="transaccion", origen_id="606", moneda_codigo="ARS",
                 categoria_id=cat_1["id"], monto_base_minor=4000, coeficiente_deuda=50.0,
                 monto_adeudado_minor=2000, fecha="2026-02-02", conn=conn_externo,
             )
@@ -232,7 +245,7 @@ def main() -> None:
         pass
     gastos_despues = manager.fetchone("SELECT COUNT(*) AS n FROM gastos_compartidos;")["n"]
     caso("rollback revierte el INSERT del gasto compartido (no queda huérfano)", gastos_antes, gastos_despues)
-    caso("rollback: listar_por_origen('transaccion', 606) no encuentra nada", [], repo.listar_por_origen("transaccion", 606))
+    caso("rollback: listar_por_origen('transaccion', 606) no encuentra nada", [], repo.listar_por_origen("transaccion", "606"))
 
     manager.desconectar()
 

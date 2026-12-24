@@ -3,23 +3,18 @@ verify/hogares_gastos_compartidos/verify_delete_shared_expense.py
 
 Verifica SharedExpensesService.delete_shared_expense() /
 GastosCompartidosRepository.eliminar() (Tarea 9, Parte B —
-docs/PROXIMOS_PASOS.md): ventana de corrección temprana (CLAUDE.md §4)
-aplicada a gastos_compartidos, mismo criterio que DebtsService.delete_debt()
-— borrado real solo si el gasto no tiene ninguna dependencia con estado
-propio generado (pagos en gasto_compartido_pagos).
+docs/PROXIMOS_PASOS.md). Desde el schema v5 (docs/DATA_MODEL_DECISIONS.md
+sección 41) ninguna fila depende de otra — un pago es una fila manual
+suelta —, así que cualquiera se puede borrar, como en `deudas`.
 
 Cubre:
-  - delete_shared_expense() sin ningún pago registrado: DELETE físico
-    permitido, la fila desaparece de verdad.
-  - delete_shared_expense() con al menos un pago parcial (vía
-    aplicar_pago()): bloqueado con SharedExpensesError, el gasto sigue
-    existiendo intacto.
-  - delete_shared_expense() sobre un gasto YA SALDADO (que por lo tanto
-    siempre tiene al menos un pago, ver aplicar_pago()): también bloqueado
-    — confirma que lo que bloquea es la dependencia (pagos), no el estado.
+  - Un gasto sin pagos: DELETE físico, la fila desaparece de verdad.
+  - Un gasto con un pago cargado: también se borra; el pago queda, con su
+    signo, y el saldo es la suma de lo que queda.
+  - Una fila manual (un pago): se borra y el saldo vuelve a subir.
   - delete_shared_expense() con gasto_id inexistente: GastoCompartidoNotFoundError.
   - delete_shared_expense() con un gasto que pertenece a OTRO hogar: rechazado
-    (misma validación de pertenencia que settle_expense()/aplicar_pago()).
+    (validación de pertenencia).
   - GastosCompartidosRepository.eliminar() en sí (DELETE físico directo,
     sin la validación de negocio — esa vive en el service).
   - update_shared_expense() (agregado junto con esta tarea — no existía
@@ -40,7 +35,6 @@ from verify._dummy_db import crear_dummy_db
 from db.database import DatabaseManager
 from services.gastos_compartidos_service import (
     SharedExpensesService,
-    SharedExpensesError,
     GastoCompartidoNotFoundError,
 )
 
@@ -85,7 +79,7 @@ def main() -> None:
     # ============================================================
     print("--- delete_shared_expense() — sin pagos registrados ---")
     gasto_sin_pagos = svc.add_shared_expense(
-        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id=8001,
+        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id="8001", moneda_codigo="ARS",
         categoria_id=cat_id, monto_base_minor=2000, coeficiente_deuda=50.0, fecha="2026-01-01",
     ).entity_id
 
@@ -98,42 +92,29 @@ def main() -> None:
     )
 
     # ============================================================
-    # delete_shared_expense() — con un pago parcial: bloqueado
+    # delete_shared_expense() — una fila manual y un gasto con un pago
     # ============================================================
-    print("\n--- delete_shared_expense() — con un pago parcial registrado ---")
+    def saldo() -> int:
+        return svc.get_net_balance(hogar)["saldo_neto_minor"]
+
+    print("\n--- delete_shared_expense() — una fila manual (un pago) ---")
     gasto_con_pago = svc.add_shared_expense(
-        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id=8002,
+        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id="8002", moneda_codigo="ARS",
         categoria_id=cat_id, monto_base_minor=10000, coeficiente_deuda=50.0, fecha="2026-01-02",
     ).entity_id
-    svc.aplicar_pago(gasto_id=gasto_con_pago, hogar_id=hogar, monto_aplicado_minor=1000, fecha="2026-01-05")
+    pago_1 = svc.add_manual_entry(hogar, "bruno", -1000, "ARS", "2026-01-05").entity_id
+    pago_2 = svc.add_manual_entry(hogar, "bruno", -1500, "ARS", "2026-01-06").entity_id
+    caso("arranque: 5000 - 1000 - 1500 = 2500", 2500, saldo())
+    caso("borrar un pago: success=True", True, svc.delete_shared_expense(gasto_id=pago_1, hogar_id=hogar).success)
+    caso("la fila del pago desapareció", None, svc._gastos_repo.obtener_por_id(pago_1))
+    caso("el saldo vuelve a subir: 5000 - 1500 = 3500", 3500, saldo())
 
-    caso_excepcion(
-        "delete_shared_expense() con un pago parcial registrado lanza SharedExpensesError",
-        SharedExpensesError,
-        lambda: svc.delete_shared_expense(gasto_id=gasto_con_pago, hogar_id=hogar),
-    )
-    caso(
-        "el gasto con pago parcial SIGUE existiendo tras el intento de borrado",
-        True,
-        svc._gastos_repo.obtener_por_id(gasto_con_pago) is not None,
-    )
-
-    # ============================================================
-    # delete_shared_expense() — gasto ya saldado (siempre tiene >=1 pago)
-    # ============================================================
-    print("\n--- delete_shared_expense() — gasto ya saldado (settle_expense) también bloqueado ---")
-    gasto_saldado = svc.add_shared_expense(
-        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id=8003,
-        categoria_id=cat_id, monto_base_minor=4000, coeficiente_deuda=50.0, fecha="2026-01-03",
-    ).entity_id
-    svc.settle_expense(gasto_id=gasto_saldado, hogar_id=hogar)
-
-    caso_excepcion(
-        "delete_shared_expense() sobre un gasto 'saldado' (settle_expense siempre deja un pago) "
-        "lanza SharedExpensesError — lo que bloquea es la dependencia (pagos), no el estado en sí",
-        SharedExpensesError,
-        lambda: svc.delete_shared_expense(gasto_id=gasto_saldado, hogar_id=hogar),
-    )
+    print("\n--- delete_shared_expense() — un gasto con un pago cargado ---")
+    caso("borrar el gasto: success=True (nada lo bloquea)", True,
+         svc.delete_shared_expense(gasto_id=gasto_con_pago, hogar_id=hogar).success)
+    caso("el gasto desapareció", None, svc._gastos_repo.obtener_por_id(gasto_con_pago))
+    caso("el pago sigue ahí: no se borra en cascada", True, svc._gastos_repo.obtener_por_id(pago_2) is not None)
+    caso("el saldo es lo que queda: -1500", -1500, saldo())
 
     # ============================================================
     # delete_shared_expense() — gasto_id inexistente / hogar equivocado
@@ -147,7 +128,7 @@ def main() -> None:
 
     hogar_2 = svc.create_hogar(nombre_creador_local="bruno", nombre_hogar="Hogar Delete GC 2").entity_id
     gasto_otro_hogar = svc.add_shared_expense(
-        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id=8004,
+        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id="8004", moneda_codigo="ARS",
         categoria_id=cat_id, monto_base_minor=1500, coeficiente_deuda=50.0, fecha="2026-01-04",
     ).entity_id
     caso_excepcion(
@@ -166,7 +147,7 @@ def main() -> None:
     # ============================================================
     print("\n--- GastosCompartidosRepository.eliminar() — DELETE físico directo, sin validación de negocio ---")
     gasto_repo_directo = svc._gastos_repo.crear(
-        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id=8005,
+        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id="8005", moneda_codigo="ARS",
         categoria_id=cat_id, monto_base_minor=999, coeficiente_deuda=50.0,
         monto_adeudado_minor=500, fecha="2026-01-06",
     )
@@ -178,7 +159,7 @@ def main() -> None:
     # ============================================================
     print("\n--- update_shared_expense() ---")
     gasto_editable = svc.add_shared_expense(
-        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id=8006,
+        hogar_id=hogar, pagador="bruno", origen_tipo="transaccion", origen_id="8006", moneda_codigo="ARS",
         categoria_id=cat_id, monto_base_minor=1200, coeficiente_deuda=50.0, fecha="2026-01-07",
         descripcion="Descripción original",
     ).entity_id

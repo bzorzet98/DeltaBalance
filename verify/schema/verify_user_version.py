@@ -15,8 +15,9 @@ B. Base existente en v0 (db/schema_v0.sql + db/seed_v0.sql + datos con la
    estructura vieja de presupuestos / ingresos_proyectados): UN backup ANTES
    de migrar, la cadena anterior convierte las tablas sin perder filas, la
    v2 borra las tablas sin uso, la v3 pasa a moneda_codigo, la v4 borra
-   autotransferencias y queda user_version = 4.
-C. La foto y las migraciones (v0 → … → v4) dejan el MISMO schema: por cada
+   autotransferencias, la v5 simplifica gastos_compartidos y queda
+   user_version = 5.
+C. La foto y las migraciones (v0 → … → v5) dejan el MISMO schema: por cada
    tabla, mismas columnas en el mismo orden (nombre, tipo, NOT NULL,
    DEFAULT, PK) y mismas FKs; mismos índices, vistas y triggers. (Los CHECK
    no se comparan: PRAGMA no los expone.)
@@ -51,7 +52,20 @@ L. v3 → v4: una base en v3 con una autotransferencia (dos transacciones
    y su vínculo): backup ANTES de migrar (en v3, con el vínculo adentro),
    la tabla autotransferencias desaparece con sus índices, sync_cambios
    queda sin ella, las dos transacciones siguen intactas, mismas tablas
-   que una base nueva, user_version = 4.
+   que una base nueva (sigue hasta v5).
+M. v4 → v5: una base en v4 con gastos compartidos y sus pagos — un gasto
+   con un pago parcial, uno NEGATIVO (reintegro mayor que la cuota) con un
+   pago, uno saldado, uno en USD (con su transacción en la base) y un pago
+   de un gasto que no existe: backup ANTES de migrar (en v4, con
+   gasto_compartido_pagos), gastos_compartidos sin estado ni
+   monto_pendiente_minor, gasto_compartido_pagos borrada (y lo suyo en
+   sync_cambios), cada pago como fila 'manual' suelta con el mismo id, el
+   pagador y la moneda de su gasto y signo opuesto al gasto, la moneda sale
+   del origen (ARS si no está en la base), el pago huérfano no se convierte,
+   el saldo del hogar y el de cada pagador iguales a los de antes, sin el
+   índice sobre estado, add_manual_entry() funciona sobre la base migrada,
+   foreign_key_check vacío, mismas tablas que una base nueva,
+   user_version = 5.
 
 Correlo con:
     python verify/schema/verify_user_version.py
@@ -67,6 +81,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from verify._dummy_db import SCHEMA_PATH, SEED_V0_PATH
 from db.database import DatabaseManager
+from services.gastos_compartidos_service import SharedExpensesService
 from db.schema_migrations import (
     BROKERS_INICIALES,
     IDS_MONEDA_REMOTOS,
@@ -80,7 +95,7 @@ from db.schema_migrations import (
     run_migrations,
 )
 
-TABLAS_ESPERADAS = 32
+TABLAS_ESPERADAS = 31
 
 
 def main() -> None:
@@ -526,7 +541,7 @@ def main() -> None:
         caso("el backup es la base en v3, con el vínculo adentro", (3, 1),
              (leer_version(copia), contar(copia, "SELECT COUNT(*) FROM autotransferencias;")))
         copia.close()
-    caso("quedó en user_version = 4", 4, leer_version(v4))
+    caso("quedó en user_version = VERSION_SCHEMA (pasó por v4 y siguió)", VERSION_SCHEMA, leer_version(v4))
     caso("la tabla autotransferencias ya no existe", False, "autotransferencias" in tablas(v4))
     caso("… ni sus índices", [], [i for i in objetos(v4, "index") if "autotransferencias" in i])
     caso("sync_cambios sin anotaciones de autotransferencias", 0,
@@ -542,6 +557,140 @@ def main() -> None:
     caso("mismas tablas que una base nueva", tablas_foto, tablas(v4))
     caso("foreign_key_check vacío", [], [tuple(f) for f in v4.execute("PRAGMA foreign_key_check;")])
     manager_v3.desconectar()
+
+    # ============================================================
+    print("\n=== M. v4 → v5: los pagos de gastos compartidos pasan a ser filas ===\n")
+    # ============================================================
+    # Una base en v4: base_en_v2() + las migraciones 3 y 4 de verdad,
+    # marcada a mano en 4 — sin pasar por inicializar(), que la llevaría a v5.
+    path_v4 = carpeta / "v4.db"
+    crudo = base_en_v2(path_v4.name)
+    MIGRACIONES_VERSIONADAS[3](crudo)
+    MIGRACIONES_VERSIONADAS[4](crudo)
+    marcar_version(crudo, 4)
+    caso("la base de prueba arranca en user_version = 4, con gasto_compartido_pagos y estado", (4, True, True), (
+        leer_version(crudo), "gasto_compartido_pagos" in tablas(crudo), "estado" in columnas(crudo, "gastos_compartidos"),
+    ))
+    categoria = crudo.execute("SELECT id FROM categorias WHERE tipo = 'egreso' LIMIT 1;").fetchone()[0]
+    hogar, gasto_a, gasto_b, gasto_c, gasto_d, pago_a, pago_b, pago_c, pago_d, pago_suelto = (str(uuid.uuid4()) for _ in range(10))
+    # D es el único gasto con su origen en esta base: una transacción en USD.
+    tx_usd = str(uuid.uuid4())
+    crudo.execute(
+        "INSERT INTO transacciones (id, fecha, concepto, cuenta_id, categoria_id, moneda_codigo, tipo_movimiento, monto_minor) "
+        "VALUES (?, '2026-08-01', 'HOTEL EN USD', (SELECT id FROM cuentas WHERE nombre = 'Caja Efectivo'), ?, 'USD', 'egreso', 5000);",
+        (tx_usd, categoria),
+    )
+    crudo.execute("INSERT INTO hogares (id, codigo_invitacion, nombre) VALUES (?, 'CASA01', 'CASA');", (hogar,))
+    for miembro in ("BRUNO", "NOE"):
+        crudo.execute("INSERT INTO hogar_miembros (hogar_id, usuario_local) VALUES (?, ?);", (hogar, miembro))
+    # (id, pagador, adeudado, pendiente guardado, estado): A pagó BRUNO 1000 y le pagaron 400; B es NEGATIVO
+    # (BRUNO debe 500 — reintegro mayor que la cuota) y pagó 300; C pagó NOE 700 y quedó saldado;
+    # D pagó BRUNO USD 50 y le pagaron 20.
+    for gasto_id, pagador, adeudado, pendiente, estado, origen in (
+        (gasto_a, "BRUNO", 100000, 60000, "pendiente", str(uuid.uuid4())),
+        (gasto_b, "BRUNO", -50000, -20000, "pendiente", str(uuid.uuid4())),
+        (gasto_c, "NOE", 70000, 0, "saldado", str(uuid.uuid4())),
+        (gasto_d, "BRUNO", 5000, 3000, "pendiente", tx_usd),
+    ):
+        crudo.execute(
+            "INSERT INTO gastos_compartidos (id, hogar_id, pagador, origen_tipo, origen_id, categoria_id, monto_base_minor, "
+            "coeficiente_deuda, monto_adeudado_minor, fecha, estado, monto_pendiente_minor, sincronizado_en) "
+            "VALUES (?, ?, ?, 'transaccion', ?, ?, ?, 100, ?, '2026-08-01', ?, ?, '2026-08-02 10:00:00');",
+            (gasto_id, hogar, pagador, origen, categoria, adeudado, adeudado, estado, pendiente),
+        )
+    # Las migraciones dejaron foreign_keys = ON en esta conexión: se apagan
+    # para poder armar el pago de un gasto que no existe.
+    crudo.commit()
+    crudo.execute("PRAGMA foreign_keys = OFF;")
+    for pago_id, gasto_id, monto, notas in (
+        (pago_a, gasto_a, 40000, "TRANSFERENCIA"), (pago_b, gasto_b, 30000, None), (pago_c, gasto_c, 70000, None),
+        (pago_d, gasto_d, 2000, None),
+        (pago_suelto, str(uuid.uuid4()), 1000, "SIN GASTO"),
+    ):
+        crudo.execute(
+            "INSERT INTO gasto_compartido_pagos (id, gasto_compartido_id, monto_aplicado_minor, tipo_pago, notas, fecha) "
+            "VALUES (?, ?, ?, 'transaccion', ?, '2026-08-15');",
+            (pago_id, gasto_id, monto, notas),
+        )
+    # Un pago pendiente de subir, como lo dejaba su trigger de sync en v4 (esta
+    # base la armó el código actual, que ya no crea triggers para la tabla).
+    crudo.execute(
+        "INSERT OR REPLACE INTO sync_cambios (tabla, clave, operacion, modificado_en) "
+        "VALUES ('gasto_compartido_pagos', ?, 'guardado', '2026-08-15 10:00:00.000');",
+        (pago_a,),
+    )
+    crudo.commit()
+    saldo_antes = contar(crudo, "SELECT saldo_neto_minor FROM vw_saldo_neto_hogar WHERE hogar_id = ?;", (hogar,))
+    por_pagador_antes = [tuple(x) for x in crudo.execute(
+        "SELECT pagador, SUM(monto_pendiente_minor) FROM gastos_compartidos GROUP BY pagador ORDER BY pagador;")]
+    crudo.close()
+
+    manager_v4 = DatabaseManager(db_path=path_v4)
+    manager_v4.inicializar()
+    v5 = manager_v4.conn
+    caso("hizo UN backup antes de migrar", 1, len(backups(path_v4)))
+    caso("… con el nombre de la versión de origen (v4)", True,
+         all("_backup_antes_migracion_v4_" in p.name for p in backups(path_v4)))
+    respaldo = next(iter(backups(path_v4)), None)
+    if respaldo is not None:
+        copia = sqlite3.connect(respaldo)
+        caso("el backup es la base en v4, con los 5 pagos", (4, 5),
+             (leer_version(copia), contar(copia, "SELECT COUNT(*) FROM gasto_compartido_pagos;")))
+        copia.close()
+    caso("quedó en user_version = 5", 5, leer_version(v5))
+    caso("gasto_compartido_pagos ya no existe", False, "gasto_compartido_pagos" in tablas(v5))
+    caso("gastos_compartidos sin estado ni monto_pendiente_minor", [],
+         [c for c in columnas(v5, "gastos_compartidos") if c in ("estado", "monto_pendiente_minor")])
+    caso("sync_cambios sin anotaciones de gasto_compartido_pagos", 0,
+         contar(v5, "SELECT COUNT(*) FROM sync_cambios WHERE tabla = 'gasto_compartido_pagos';"))
+
+    def fila_pago(pago_id: str):
+        fila = v5.execute(
+            "SELECT origen_tipo, origen_id, hogar_id, pagador, categoria_id, moneda_codigo, monto_base_minor, "
+            "coeficiente_deuda, monto_adeudado_minor, fecha, descripcion, sincronizado_en FROM gastos_compartidos WHERE id = ?;", (pago_id,),
+        ).fetchone()
+        return tuple(fila) if fila is not None else None
+
+    caso("pago de A: fila 'manual' SUELTA con el MISMO id, pagador del gasto, ARS, −400.00, coef 100, sus notas",
+         ("manual", None, hogar, "BRUNO", None, "ARS", -40000, 100.0, -40000, "2026-08-15", "TRANSFERENCIA", None),
+         fila_pago(pago_a))
+    caso("pago de B (gasto NEGATIVO), sin notas: fila POSITIVA +300.00 (achica la deuda), descripción 'PAGO'",
+         ("manual", None, hogar, "BRUNO", None, "ARS", 30000, 100.0, 30000, "2026-08-15", "PAGO", None), fila_pago(pago_b))
+    caso("pago de C (de NOE): pagador NOE, −700.00",
+         ("manual", None, hogar, "NOE", None, "ARS", -70000, 100.0, -70000, "2026-08-15", "PAGO", None), fila_pago(pago_c))
+    caso("pago de D: en USD, como su gasto, −20.00",
+         ("manual", None, hogar, "BRUNO", None, "USD", -2000, 100.0, -2000, "2026-08-15", "PAGO", None), fila_pago(pago_d))
+    caso("el pago de un gasto que no existe no se convierte", None, fila_pago(pago_suelto))
+    caso("moneda de cada gasto: ARS por defecto si el origen no está (y conserva sincronizado_en); la del origen si está (y se vuelve a subir)",
+         [("ARS", "2026-08-02 10:00:00")] * 3 + [("USD", None)], [
+             tuple(v5.execute("SELECT moneda_codigo, sincronizado_en FROM gastos_compartidos WHERE id = ?;", (g,)).fetchone())
+             for g in (gasto_a, gasto_b, gasto_c, gasto_d)
+         ])
+    caso("los gastos conservan su monto, su origen_tipo y su categoría",
+         [("transaccion", categoria, m) for m in (100000, -50000, 70000, 5000)], [
+             tuple(v5.execute(
+                 "SELECT origen_tipo, categoria_id, monto_adeudado_minor FROM gastos_compartidos WHERE id = ?;", (g,)).fetchone())
+             for g in (gasto_a, gasto_b, gasto_c, gasto_d)
+         ])
+    caso("saldo de cada pagador = lo que tenía pendiente en v4", por_pagador_antes, [tuple(x) for x in v5.execute(
+        "SELECT pagador, SUM(monto_adeudado_minor) FROM gastos_compartidos GROUP BY pagador ORDER BY pagador;")])
+    caso("saldo del hogar (vw_saldo_neto_hogar) igual que antes de migrar", saldo_antes,
+         contar(v5, "SELECT saldo_neto_minor FROM vw_saldo_neto_hogar WHERE hogar_id = ?;", (hogar,)))
+    caso("sin el índice sobre estado ni el de gasto_compartido_pagos", [],
+         [i for i in objetos(v5, "index") if i in ("idx_gastos_compartidos_estado", "idx_gasto_compartido_pagos_gasto")])
+    caso("conserva los índices y triggers de gastos_compartidos", True, {
+        "idx_gastos_compartidos_hogar", "idx_gastos_compartidos_origen",
+    } <= set(objetos(v5, "index")) and {
+        "trg_gastos_compartidos_updated", "trg_sync_gastos_compartidos_insert",
+    } <= set(objetos(v5, "trigger")))
+    servicio = SharedExpensesService(manager_v4)
+    servicio.add_manual_entry(hogar, "BRUNO", -60000, "ARS", "2026-09-01")
+    caso("add_manual_entry() sobre la base migrada: el saldo baja 600.00", saldo_antes - 60000,
+         servicio.get_net_balance(hogar)["saldo_neto_minor"])
+    caso("list_shared_expenses() lista los 4 gastos, sus 4 pagos y el nuevo", 9, len(servicio.list_shared_expenses(hogar)))
+    caso("mismas tablas que una base nueva", tablas_foto, tablas(v5))
+    caso("foreign_key_check vacío", [], [tuple(f) for f in v5.execute("PRAGMA foreign_key_check;")])
+    manager_v4.desconectar()
 
     print(f"\n{casos_ok}/{casos_total} casos OK")
     print(f"(Las bases de prueba y sus backups quedan en {carpeta} — no es data/.)")

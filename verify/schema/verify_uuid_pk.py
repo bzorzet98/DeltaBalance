@@ -27,7 +27,10 @@ C. legacy_migration/migrar_a_uuid_pk.py de punta a punta sobre una base
    SALTEADA desde v3: el script copia una base con moneda_id entero en una
    base v3 nueva (moneda_codigo) y no está actualizado para eso — decisión
    del usuario. El escenario queda en _parte_c_migrar_a_uuid_pk(), sin
-   llamarse, por si el script se actualiza.
+   llamarse, por si el script se actualiza. (Si se reactiva: desde v5 la
+   base nueva tampoco tiene gasto_compartido_pagos — los pagos son filas
+   de gastos_compartidos con origen_tipo = 'manual' —, así que los casos que
+   la cuentan/leen en el destino también habría que adaptarlos.)
 
 Correlo con:
     python verify/schema/verify_uuid_pk.py

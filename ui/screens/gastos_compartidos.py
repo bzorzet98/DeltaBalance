@@ -13,16 +13,15 @@ FeesService/SnapshotsService — nunca repositories/ ni db/ directo
 (CLAUDE.md §2/§3).
 
 Saldo anterior: al final de la tabla, una fila "SALDO ANTERIOR" (FilaPie)
-por (pagador, moneda) del hogar elegido con pendiente al cierre del mes
+por (pagador, moneda) del hogar elegido con saldo al cierre del mes
 anterior distinto de cero (SnapshotsService.get_saldos_anteriores_
 compartidos(); snapshot, o en vivo si falta), con el fondo verde/rojo
 y el signo desde tu punto de vista, como la columna Adeudado (lo que
 pagaste vos te lo deben: +; lo que pagó otro miembro lo debés: −). Respeta los
-filtros de Pagador, Moneda y Estado. Se cachea por (hogar, período). El
-botón ↻ de la barra recalcula todos los snapshots
-(ui/components/saldo_anterior.py). Ojo: el snapshot usa el pendiente de
-cuando se recalculó — tras un pago de un gasto viejo, la fila queda vieja
-hasta el próximo ↻.
+filtros de Pagador y Moneda. Se cachea por (hogar, período). El botón ↻ de
+la barra recalcula todos los snapshots (ui/components/saldo_anterior.py):
+hace falta después de cargar, editar o borrar una fila de un mes ya cerrado
+que tenga snapshot.
 
 --- Hogar ---
 
@@ -40,45 +39,43 @@ que exista la sincronización). El nombre del hogar y los porcentajes se
 muestran pero NO se pueden editar todavía: SharedExpensesService no tiene
 cómo hacerlo (TODO en _abrir_configuracion()).
 
---- Moneda y concepto de cada gasto ---
+--- Moneda y concepto de cada fila ---
 
-gastos_compartidos no tiene moneda ni concepto propios (db/schema.sql): se
-sacan del ORIGEN del gasto — la transacción (TransactionService.get()), la
-compra (FeesService.get_purchase()) o, para una cuota de una compra
-prorrateada, la compra de esa cuota (mapa cuota → compra armado una vez
-con FeesService.get_fees_for_purchase()). Se cachean por origen mientras
-la pantalla vive (ui/app.py la reconstruye si otra pantalla cambió datos).
-La descripción propia del gasto, si tiene, reemplaza al concepto del origen.
+La moneda es la de la fila (schema v5), con su símbolo y sus decimales como
+los devuelve list_shared_expenses(). El concepto es la descripción propia de la fila; si no
+tiene, el del ORIGEN — la transacción (TransactionService.get()), la compra
+(FeesService.get_purchase()) o, para una cuota de una compra prorrateada, la
+compra de esa cuota (mapa cuota → compra armado una vez con
+FeesService.get_fees_for_purchase()) —, o CONCEPTO_MANUAL en una fila
+manual, que no tiene origen. Los orígenes se cachean mientras la pantalla
+vive (ui/app.py la reconstruye si otra pantalla cambió datos).
 Un gasto del OTRO miembro tiene su origen en la base de él, no acá: la
 sincronización trae el concepto de ese origen y lo deja como descripción
 del gasto (sync/referencias.py, "El concepto del ORIGEN"), así que se ve
 el concepto real en vez de "ORIGEN #… NO ENCONTRADO" — que queda solo
 para un gasto que todavía no lo trae (hasta que su autor sincronice con
-esta versión). Su moneda sigue siendo la default (MONEDA_DEFAULT): la del
-origen no viaja.
+esta versión).
 
 --- Saldo neto ---
 
-Desde el punto de vista del usuario local: un gasto que pagaste vos suma
-(te deben su pendiente), uno que pagó otro miembro resta (debés). Por
-moneda, nunca mezcladas, sobre los gastos 'pendiente' del hogar con fecha
-<= último día del mes elegido: el saldo al cierre de ese mes, sin meses
-futuros (mismo criterio que Deudas, el Registro y los snapshots de
-SnapshotsService, "compartidos_mensuales"). Mismo límite que los
-snapshots: usa el pendiente de HOY, así que un pago con fecha posterior
-al mes elegido ya lo descuenta.
+La suma de TODAS las filas del hogar (gastos y filas manuales, cada una con
+su signo) con fecha <= último día del mes elegido, por moneda, nunca
+mezcladas, y desde el punto de vista del usuario local: lo que pagaste vos
+suma (te deben), lo que pagó otro miembro resta (debés). Un pago es una fila
+de signo contrario con el mismo pagador, así que descuenta solo.
+Se calcula siempre en vivo, sobre las mismas filas que trae la pantalla
+(list_shared_expenses() hasta el último día del mes, sin límite de
+cantidad), así que un cambio en un mes cerrado se ve en el momento. Solo
+la fila SALDO ANTERIOR sale del snapshot.
 SharedExpensesService.get_net_balance() no se usa: suma todas las monedas
 juntas y no mira quién pagó.
 
 --- Fila de alta ---
 
-gastos_compartidos.origen_tipo solo admite 'transaccion'/'compra_cuotas'/
-'cuota_credito' (CHECK del schema): un gasto compartido no se puede crear
-de cero. La fila de alta COMPARTE UN MOVIMIENTO YA CARGADO: en Concepto se
+La fila de alta COMPARTE UN MOVIMIENTO YA CARGADO: en Concepto se
 elige un movimiento del Registro del mes elegido que todavía no esté
 compartido; Pagador (vos), Categoría, Monto base, Moneda y Fecha salen de
-él (Estado muestra PENDIENTE en gris: así nace todo gasto). A diferencia
-de Deudas, acá no hay carga libre: el CHECK del schema lo impide. El
+él. Las filas manuales (pagos) se cargan con Registrar pago. El
 reparto se elige con [%] [0.XX] [$] (ui/components/tipo_valor.py) en la
 celda unida Coeficiente + Adeudado (190 px, exactamente esas dos
 columnas), con la vista previa del adeudado al
@@ -95,33 +92,31 @@ activarlo, y ahí Enter o un click confirman.
 
 --- Tabla ---
 
-Los gastos cuya fecha cae en el mes elegido. Mismo esquema de columnas que
-Deudas (… montos → Moneda, Fecha, Estado): Concepto, Pagador y Categoría
+Las filas cuya fecha cae en el mes elegido. Mismo esquema de columnas que
+Deudas (… montos → Moneda, Fecha): Concepto, Pagador y Categoría
 se estiran con la ventana; las demás tienen ancho fijo, pero todos los
-bordes se arrastran (tabla_planilla.py, "Columnas"). Moneda sale del
-origen y no se edita acá. Edición inline (CLAUDE.md
-§10), todo vía update_shared_expense(): Concepto (la descripción propia;
-vacía = vuelve al concepto del origen) y Fecha en cualquier estado; Monto
-base y Coeficiente (en %) solo con el gasto 'pendiente' — el service
-además los bloquea si ya tiene pagos (CLAUDE.md §4). Adeudado se
-recalcula solo; si hubo pagos parciales, el pendiente va en su tooltip.
-Adeudado (y su tooltip) se muestra con signo desde tu punto de vista,
+bordes se arrastran (tabla_planilla.py, "Columnas"). Moneda no se edita
+acá. Edición inline (CLAUDE.md §10), todo vía update_shared_expense():
+Concepto (la descripción propia; vacía = vuelve al concepto del origen),
+Fecha, Monto base y Coeficiente (en %), en cualquier fila — ninguna depende
+de otra (schema v5), el usuario es responsable de los signos. Adeudado se
+recalcula solo.
+
+Filas manuales (schema v5): un pago es una fila suelta (origen_tipo
+'manual', sin origen ni categoría), con su propio signo, pagador y moneda;
+no apunta a ningún gasto, así que no hay pendiente ni estado por gasto.
+Adeudado se muestra con signo desde tu punto de vista,
 igual que el saldo neto: lo pagaste vos → + verde (te deben); lo pagó
 otro miembro → − rojo (debés). El orden y los filtros usan ese mismo
 valor con signo.
 
-Barra flotante: Eliminar (delete_shared_expense(): solo sin pagos),
-Registrar pago (un solo gasto pendiente: monto — precargado con el
-pendiente —, tipo de pago y fecha; aplicar_pago() ajusta un sobrepago al
-pendiente exacto) y la suma (Σ) del adeudado de las filas seleccionadas,
+Barra flotante: Eliminar (delete_shared_expense(), cualquier fila),
+Registrar pago (con un solo gasto seleccionado: monto — precargado con su
+adeudado —, fecha y descripción; add_manual_entry() con el mismo pagador y
+moneda del gasto y el signo opuesto al de su adeudado, así achica el saldo)
+y la suma (Σ) del adeudado de las filas seleccionadas,
 con el mismo signo que la columna (neto, una por moneda — igual que el
 Registro).
-
---- Límite conocido (services/, fuera de alcance) ---
-
-SharedExpensesService.list_shared_expenses() no expone paginación y el
-repositorio pagina de a 50: la pantalla ve los 50 gastos más recientes del
-hogar (y los 50 pendientes más recientes para el saldo).
 """
 
 import calendar
@@ -161,7 +156,6 @@ from ui.theme.tabla_tokens import (
     BTN_REGISTRAR_PAGO,
     PESO_MONTO,
     TEXT_ACCENT,
-    TEXT_MUTED,
     TEXT_NEGATIVO,
     TEXT_POSITIVO,
     TEXT_PRIMARY,
@@ -172,7 +166,7 @@ from utils.money import amount_display
 
 # --- Configuración de layout ---
 
-# Mismo esquema que Deudas: datos propios → montos → Moneda, Fecha, Estado.
+# Mismo esquema que Deudas: datos propios → montos → Moneda, Fecha.
 # Las fijas no se estiran con la ventana pero se arrastran igual (ver
 # docstring de tabla_planilla.py, "Columnas").
 ANCHO_COEFICIENTE = 80
@@ -188,18 +182,19 @@ COLUMNAS = [
             alineacion=ft.Alignment.CENTER_RIGHT, ancho_min=ANCHO_ADEUDADO),
     Columna("moneda", "MONEDA", 70, redimensionable=False),
     Columna("fecha", "FECHA", 100, redimensionable=False),
-    Columna("estado", "ESTADO", 80, redimensionable=False),
 ]
 PREF_ANCHOS_COLUMNAS = "compartidos_anchos_columnas"
 # Alta: [%][0.XX][$] + valor + vista previa ocupan Coeficiente + Adeudado
 # (80 + 110 = 190 px; adentro: ANCHO_PILLS = 76 px de pills, la vista previa
-# y el resto para el valor). Moneda y Estado quedan con lo suyo.
+# y el resto para el valor). Moneda queda con lo suyo.
 COLUMNAS_UNIDAS_ALTA = {"coeficiente": 2}
 ORDEN_TIPOS = (TIPO_PORCENTAJE, TIPO_COEFICIENTE, TIPO_MONTO)
 ANCHO_VISTA_PREVIA = 52
 TAMANIO_VISTA_PREVIA = TypographyTokens.REGISTRO_FONT_HEADER
 ESPACIO_ALTA = 4
-ESTADO_ALTA = "PENDIENTE"
+ORIGEN_TIPO_MANUAL = "manual"  # gastos_compartidos.origen_tipo de una fila sin origen (CHECK del schema)
+CONCEPTO_MANUAL = "MOVIMIENTO MANUAL"
+PREFIJO_CONCEPTO_PAGO = "PAGO — "
 ANCHO_SELECTOR_HOGAR = 220
 ANCHO_DIALOGO = 380
 ANCHO_CAMPO_PORCENTAJE = 90
@@ -208,14 +203,11 @@ LIMITE_MOVIMIENTOS_DEL_MES = 500
 LOTE_COMPRAS = 500
 MONEDA_DEFAULT = "ARS"
 DECIMALES_DEFAULT = 2
-SIMBOLO_DEFAULT = "$"
 # Coeficiente tipeado (0.XX / %): 0.3 * 100 = 30.000000000000004 → se redondea.
 DECIMALES_COEFICIENTE = 4
 DECIMALES_COEFICIENTE_VISIBLES = 2
-TIPOS_PAGO = [("transaccion", "TRANSACCIÓN"), ("compensacion", "COMPENSACIÓN"), ("ajuste", "AJUSTE")]
 TOOLTIP_SIN_SINCRONIZACION = "DISPONIBLE CUANDO SE ACTIVE LA SINCRONIZACIÓN"
 TOOLTIP_SIN_EDICION = "TODAVÍA NO SE PUEDE EDITAR DESDE LA APP"
-MOTIVO_SALDADO = "NO SE PUEDE MODIFICAR: EL GASTO YA FUE SALDADO."
 
 
 # ============================================================
@@ -314,12 +306,12 @@ def build(
         raiz.controls = [_pantalla_hogar(usuario, hogares)]
 
     def _pantalla_hogar(usuario: str, hogares: list[dict]) -> ft.Control:
-        datos: dict[str, Any] = {"gastos": [], "pendientes": [], "origenes": {}, "cuotas": None}
+        datos: dict[str, Any] = {"gastos": [], "origenes": {}, "cuotas": None}
 
         def _hogar_actual() -> dict:
             return next(h for h in hogares if h["hogar_id"] == ui["hogar_id"])
 
-        # --- Origen de cada gasto (moneda + concepto), ver docstring ---
+        # --- Concepto de cada fila sin descripción propia, ver docstring ---
 
         def _mapa_cuotas() -> dict[int, tuple[dict, int]]:
             """cuota_credito id → (compra, número de cuota). Se arma una sola vez, solo si hace falta."""
@@ -341,53 +333,44 @@ def build(
                 datos["cuotas"] = mapa
             return datos["cuotas"]
 
-        def _resolver_origen(origen_tipo: str, origen_id: str) -> dict:
-            fila, concepto = None, None
+        def _concepto_origen(origen_tipo: str, origen_id: Optional[str]) -> str:
+            if origen_tipo == ORIGEN_TIPO_MANUAL:
+                return CONCEPTO_MANUAL
+            if origen_tipo == "cuota_credito" and origen_id in _mapa_cuotas():
+                compra, numero_cuota = _mapa_cuotas()[origen_id]
+                return f"{compra['concepto']} — CUOTA {numero_cuota}/{compra['total_cuotas']}"
+            fila = None
             if origen_tipo == "transaccion":
                 fila = transaction_service.get(origen_id)
-                concepto = fila["concepto"] if fila else None
             elif origen_tipo == "compra_cuotas":
                 fila = fees_service.get_purchase(origen_id)
-                concepto = fila["concepto"] if fila else None
-            elif origen_tipo == "cuota_credito" and origen_id in _mapa_cuotas():
-                compra, numero_cuota = _mapa_cuotas()[origen_id]
-                # La compra del mapa sale de list_purchases(), que NO trae
-                # currency_symbol (KeyError al abrir la pantalla con una
-                # compra prorrateada compartida): la moneda, de get_purchase().
-                fila = fees_service.get_purchase(compra["id"])
-                concepto = f"{compra['concepto']} — CUOTA {numero_cuota}/{compra['total_cuotas']}"
             if fila is None:
-                return {
-                    "concepto_origen": f"ORIGEN #{origen_id} NO ENCONTRADO", "currency_code": MONEDA_DEFAULT,
-                    "decimales": DECIMALES_DEFAULT, "currency_symbol": SIMBOLO_DEFAULT,
-                }
-            return {
-                "concepto_origen": concepto or "", "currency_code": fila["currency_code"],
-                "decimales": fila["decimales"], "currency_symbol": fila["currency_symbol"] or "",
-            }
+                return f"ORIGEN #{origen_id} NO ENCONTRADO"
+            return fila["concepto"] or ""
 
         def _con_origen(g: dict) -> dict:
             clave = (g["origen_tipo"], g["origen_id"])
             if clave not in datos["origenes"]:
-                datos["origenes"][clave] = _resolver_origen(*clave)
-            g.update(datos["origenes"][clave])
+                datos["origenes"][clave] = _concepto_origen(*clave)
+            g["concepto_origen"] = datos["origenes"][clave]
             return g
 
         # --- Datos ---
 
-        def _cargar_gastos() -> list[dict]:
-            hogar_id = ui["hogar_id"]
-            # dict() antes de pasar a la UI (CLAUDE.md §11).
-            datos["gastos"] = [_con_origen(dict(g)) for g in shared_expenses_service.list_shared_expenses(hogar_id)]
-            datos["pendientes"] = [
-                _con_origen(dict(g)) for g in shared_expenses_service.list_shared_expenses(hogar_id, estado="pendiente")
-            ]
-            mes = f"{ui['anio']:04d}-{ui['mes']:02d}"
-            return [g for g in datos["gastos"] if (g["fecha"] or "")[:7] == mes]
+        def _es_manual(g: dict) -> bool:
+            return g["origen_tipo"] == ORIGEN_TIPO_MANUAL
 
-        def _fin_de_mes() -> str:
-            ultimo = calendar.monthrange(ui["anio"], ui["mes"])[1]
-            return f"{ui['anio']:04d}-{ui['mes']:02d}-{ultimo:02d}"
+        def _cargar_gastos() -> list[dict]:
+            """Las filas del mes elegido. Trae todas hasta el cierre de ese mes: el saldo neto las suma."""
+            ultimo_dia = calendar.monthrange(ui["anio"], ui["mes"])[1]
+            mes = f"{ui['anio']:04d}-{ui['mes']:02d}"
+            # dict() antes de pasar a la UI (CLAUDE.md §11).
+            datos["gastos"] = [
+                dict(g) for g in shared_expenses_service.list_shared_expenses(
+                    ui["hogar_id"], date_to=f"{mes}-{ultimo_dia:02d}",
+                )
+            ]
+            return [_con_origen(g) for g in datos["gastos"] if g["fecha"].startswith(mes)]
 
         def _signo_mio(g: dict) -> int:
             """+1 si lo pagaste vos (te deben), -1 si lo pagó otro miembro (debés)."""
@@ -401,7 +384,7 @@ def build(
             return g["descripcion"] or g["concepto_origen"]
 
         def _monto(g: dict, minor: int) -> str:
-            return _texto_monto(minor, g["decimales"], g["currency_symbol"])
+            return _texto_monto(minor, g["decimales"], g["currency_symbol"] or "")
 
         def _texto_coeficiente(g: dict) -> str:
             return f"{round(g['coeficiente_deuda'], DECIMALES_COEFICIENTE_VISIBLES):g}"
@@ -422,9 +405,7 @@ def build(
                 return _monto(g, _adeudado_mio(g))
             if columna == "moneda":
                 return g["currency_code"] or ""
-            if columna == "fecha":
-                return g["fecha"] or ""
-            return (g["estado"] or "").upper()
+            return g["fecha"] or ""
 
         def _clave_orden(g: dict, columna: str) -> Any:
             if columna == "monto_base":
@@ -438,8 +419,8 @@ def build(
         def _firma(g: dict) -> tuple:
             return (
                 g["descripcion"], g["concepto_origen"], g["pagador"], g["category_name"], g["monto_base_minor"],
-                g["coeficiente_deuda"], g["monto_adeudado_minor"], g["monto_pendiente_minor"], g["fecha"],
-                g["estado"], g["currency_code"], g["decimales"], g["currency_symbol"],
+                g["coeficiente_deuda"], g["monto_adeudado_minor"], g["fecha"],
+                g["origen_tipo"], g["origen_id"], g["currency_code"], g["decimales"], g["currency_symbol"],
             )
 
         # --- Barra del hogar: selector, ⚙ y saldo neto ---
@@ -470,13 +451,11 @@ def build(
             codigo_sel = ui["moneda_saldo"]
             netos: dict[str, int] = {}
             formato: dict[str, tuple[int, str]] = {}
-            # Al cierre del mes elegido: los gastos con fecha posterior no cuentan (ver docstring, "Saldo neto").
-            fin_de_mes = _fin_de_mes()
-            for g in datos["pendientes"]:
-                if (g["fecha"] or "") > fin_de_mes:
-                    continue
-                netos[g["currency_code"]] = netos.get(g["currency_code"], 0) + _signo_mio(g) * g["monto_pendiente_minor"]
-                formato[g["currency_code"]] = (g["decimales"], g["currency_symbol"])
+            # Todas las filas hasta el cierre del mes elegido, con su signo (los pagos descuentan solos).
+            for g in datos["gastos"]:
+                codigo = g["currency_code"]
+                netos[codigo] = netos.get(codigo, 0) + _adeudado_mio(g)
+                formato[codigo] = (g["decimales"], g["currency_symbol"] or "")
             neto = netos.get(codigo_sel, 0)
             chips: list[ChipResumen] = []
             if neto:
@@ -523,26 +502,22 @@ def build(
             return pie["filas"]
 
         def _calcular_filas_pie() -> list[FilaPie]:
-            """Una fila por (pagador, moneda) del hogar con pendiente al cierre del mes anterior distinto de cero."""
+            """Una fila por (pagador, moneda) del hogar con saldo al cierre del mes anterior distinto de cero."""
             filas: list[FilaPie] = []
             for entrada in snapshots_service.get_saldos_anteriores_compartidos(ui["hogar_id"], ui["mes"], ui["anio"]):
-                pendiente = entrada["monto_minor"]
-                if not pendiente:
+                if not entrada["monto_minor"]:
                     continue
                 # Desde tu punto de vista, como la columna Adeudado: lo que pagaste vos te lo deben (+).
-                pendiente_mio = (1 if entrada["pagador"] == usuario else -1) * pendiente
+                saldo_mio = _signo_mio(entrada) * entrada["monto_minor"]
                 filas.append(FilaPie(
                     textos={
                         "concepto": TEXTO_SALDO_ANTERIOR,
                         "pagador": entrada["pagador"],
-                        "adeudado": _texto_monto(pendiente_mio, entrada["decimales"], entrada["moneda_simbolo"]),
+                        "adeudado": _texto_monto(saldo_mio, entrada["decimales"], entrada["moneda_simbolo"]),
                         "moneda": entrada["moneda_codigo"],
-                        "estado": ESTADO_ALTA,
                     },
-                    positiva=pendiente_mio > 0,
-                    valores_filtro={
-                        "pagador": entrada["pagador"], "moneda": entrada["moneda_codigo"], "estado": ESTADO_ALTA,
-                    },
+                    positiva=saldo_mio > 0,
+                    valores_filtro={"pagador": entrada["pagador"], "moneda": entrada["moneda_codigo"]},
                     tooltip=TOOLTIP_SALDO_ANTERIOR,
                 ))
             return filas
@@ -800,8 +775,6 @@ def build(
                     "coeficiente": ft.Row([campo_valor.control, vista_previa], spacing=ESPACIO_ALTA),
                     "moneda": texto_moneda,
                     "fecha": texto_fecha,
-                    # Todo gasto nuevo nace PENDIENTE (informativo, no se elige).
-                    "estado": texto_celda(ESTADO_ALTA, color=TEXT_MUTED),
                 },
                 boton=boton_confirmar,
                 foco=campo_movimiento.campo_texto,
@@ -862,11 +835,9 @@ def build(
         # --- Filas de datos: celdas editables inline (CLAUDE.md §10) ---
 
         def _construir_celdas(g: dict) -> dict[str, ft.Control]:
-            pendiente = g["estado"] == "pendiente"
-
             def _guardar(**kwargs) -> str:
                 shared_expenses_service.update_shared_expense(gasto_id=g["id"], hogar_id=ui["hogar_id"], **kwargs)
-                return f"GASTO COMPARTIDO #{g['id']} ACTUALIZADO."
+                return f"{'MOVIMIENTO MANUAL' if _es_manual(g) else 'GASTO COMPARTIDO'} #{g['id']} ACTUALIZADO."
 
             def _guardar_concepto(nuevo: str) -> str:
                 # Vacío = sin descripción propia (vuelve al concepto del origen).
@@ -891,47 +862,27 @@ def build(
                     raise ValueError("LA FECHA DEBE TENER EL FORMATO AAAA-MM-DD.") from None
                 return _guardar(fecha=nuevo.strip())
 
-            def _lectura_monto(clave: str, texto: str, color: str, tooltip: Optional[str] = None) -> ft.Control:
-                return tabla.celda_lectura(clave, texto_celda(
-                    texto, color=color, size=TypographyTokens.REGISTRO_FONT_MONTO, weight=PESO_MONTO, tooltip=tooltip,
-                ))
-
             # Adeudado desde tu punto de vista: + verde si te deben, − rojo si debés.
-            a_favor = _adeudado_mio(g) > 0
-            color_adeudado = TEXT_MUTED if not pendiente else (TEXT_POSITIVO if a_favor else TEXT_NEGATIVO)
-            tooltip_adeudado = None
-            if g["monto_pendiente_minor"] != g["monto_adeudado_minor"]:
-                tooltip_adeudado = f"PENDIENTE: {_monto(g, _signo_mio(g) * g['monto_pendiente_minor'])}"
-
-            texto_base = _valor_columna(g, "monto_base")
-            texto_coeficiente = _valor_columna(g, "coeficiente")
-            if pendiente:
-                celda_base = tabla.celda_monto(
-                    g, "monto_base", texto_base, TEXT_PRIMARY, g["monto_base_minor"], g["decimales"],
-                    _guardar_monto_base,
-                )
-                celda_coeficiente = tabla.celda_texto(
-                    g, "coeficiente", texto_coeficiente, _guardar_coeficiente, valor_inicial=_texto_coeficiente(g),
-                )
-            else:
-                celda_base = _lectura_monto("monto_base", texto_base, TEXT_MUTED, f"{texto_base} ({MOTIVO_SALDADO})")
-                celda_coeficiente = tabla.celda_lectura("coeficiente", texto_celda(
-                    texto_coeficiente, color=TEXT_MUTED, tooltip=f"{texto_coeficiente} ({MOTIVO_SALDADO})",
-                ))
+            color_adeudado = TEXT_POSITIVO if _adeudado_mio(g) > 0 else TEXT_NEGATIVO
 
             return {
                 "concepto": tabla.celda_texto(g, "concepto", _concepto(g), _guardar_concepto),
                 "pagador": tabla.celda_lectura("pagador", texto_celda(g["pagador"] or "", color=TEXT_SECONDARY)),
                 "categoria": tabla.celda_lectura("categoria", texto_celda(g["category_name"] or "")),
-                "monto_base": celda_base,
-                "coeficiente": celda_coeficiente,
-                "adeudado": _lectura_monto(
-                    "adeudado", _valor_columna(g, "adeudado"), color_adeudado, tooltip_adeudado,
+                "monto_base": tabla.celda_monto(
+                    g, "monto_base", _valor_columna(g, "monto_base"), TEXT_PRIMARY, g["monto_base_minor"], g["decimales"],
+                    _guardar_monto_base,
                 ),
-                # Moneda del origen (el gasto no tiene moneda propia): no se edita acá.
+                "coeficiente": tabla.celda_texto(
+                    g, "coeficiente", _valor_columna(g, "coeficiente"), _guardar_coeficiente,
+                    valor_inicial=_texto_coeficiente(g),
+                ),
+                "adeudado": tabla.celda_lectura("adeudado", texto_celda(
+                    _valor_columna(g, "adeudado"), color=color_adeudado, size=TypographyTokens.REGISTRO_FONT_MONTO,
+                    weight=PESO_MONTO,
+                )),
                 "moneda": tabla.celda_lectura("moneda", texto_celda(_valor_columna(g, "moneda"), color=TEXT_SECONDARY)),
                 "fecha": tabla.celda_texto(g, "fecha", g["fecha"] or "", _guardar_fecha),
-                "estado": tabla.celda_lectura("estado", texto_celda(_valor_columna(g, "estado"), color=TEXT_SECONDARY)),
             }
 
         # --- Barra flotante: eliminar / registrar pago ---
@@ -951,25 +902,27 @@ def build(
         def _motivo_sin_pago(filas: list[dict]) -> Optional[str]:
             if len(filas) != 1:
                 return "SELECCIONÁ UN SOLO GASTO PARA REGISTRAR UN PAGO."
-            if filas[0]["estado"] != "pendiente":
-                return "EL GASTO YA ESTÁ SALDADO."
+            if _es_manual(filas[0]):
+                return "ES UN MOVIMIENTO MANUAL: SELECCIONÁ UN GASTO PARA REGISTRAR UN PAGO."
             return None
 
         def _dialogo_pago(filas: list[dict]) -> None:
+            """Un pago es una fila manual suelta: mismo pagador y moneda que el gasto, signo opuesto al de su adeudado."""
             g = filas[0]
+            signo_pago = -1 if g["monto_adeudado_minor"] > 0 else 1
             campo_monto = CampoMonto(
                 page, on_confirmar=lambda monto_minor: None, decimales=g["decimales"],
-                valor_inicial_minor=abs(g["monto_pendiente_minor"]), label="MONTO", autofocus=True,
-            )
-            dropdown_tipo_pago = ft.Dropdown(
-                label="TIPO DE PAGO", options=[ft.dropdown.Option(key=k, text=t) for k, t in TIPOS_PAGO],
-                value=TIPOS_PAGO[0][0],
+                valor_inicial_minor=abs(g["monto_adeudado_minor"]), label="MONTO", autofocus=True,
             )
             campo_fecha = ft.TextField(label="FECHA (AAAA-MM-DD)", value=date.today().isoformat())
+            campo_descripcion = ft.TextField(
+                label="DESCRIPCIÓN (OPCIONAL)", value=f"{PREFIJO_CONCEPTO_PAGO}{_concepto(g)}",
+            )
 
             def _confirmar(e=None) -> None:
                 valor = numero(campo_monto.texto) if campo_monto.confirmar() else None
-                if valor is None or valor <= 0:
+                monto_minor = round(valor * 10 ** g["decimales"]) if valor is not None else 0
+                if monto_minor <= 0:
                     _mostrar_error("EL MONTO DEBE SER UN NÚMERO MAYOR A 0.")
                     return
                 fecha_str = (campo_fecha.value or "").strip()
@@ -979,24 +932,17 @@ def build(
                     _mostrar_error("LA FECHA DEBE TENER EL FORMATO AAAA-MM-DD.")
                     return
                 try:
-                    resultado = shared_expenses_service.aplicar_pago(
-                        gasto_id=g["id"], hogar_id=ui["hogar_id"],
-                        monto_aplicado_minor=round(valor * 10 ** g["decimales"]),
-                        fecha=fecha_str, tipo_pago=dropdown_tipo_pago.value,
+                    shared_expenses_service.add_manual_entry(
+                        hogar_id=ui["hogar_id"], pagador=g["pagador"], monto_minor=signo_pago * monto_minor,
+                        moneda_codigo=g["currency_code"], fecha=fecha_str,
+                        descripcion=(campo_descripcion.value or "").strip() or None,
                     )
                 except (SharedExpensesError, ValueError) as err:
                     _mostrar_error(str(err))
                     return
                 _cerrar_dialogo()
                 tabla.recargar(limpiar_seleccion=True)
-                mensaje = f"PAGO DE {_monto(g, resultado.data['monto_aplicado_minor'])} REGISTRADO."
-                if resultado.data["ajustado"]:
-                    mensaje += " (SE AJUSTÓ AL PENDIENTE EXACTO.)"
-                if resultado.data["saldado"]:
-                    mensaje += " GASTO SALDADO."
-                else:
-                    mensaje += f" PENDIENTE: {_monto(g, resultado.data['pendiente_minor'])}."
-                _mostrar_ok(mensaje)
+                _mostrar_ok(f"PAGO DE {_monto(g, monto_minor)} {g['currency_code']} REGISTRADO.")
 
             page.show_dialog(ft.AlertDialog(
                 modal=True,
@@ -1006,10 +952,10 @@ def build(
                     content=ft.Column(
                         [
                             ft.Text(
-                                f"PENDIENTE ACTUAL: {_monto(g, g['monto_pendiente_minor'])} {g['currency_code']}",
+                                f"ADEUDADO DEL GASTO: {_monto(g, _adeudado_mio(g))} {g['currency_code']}",
                                 color=TEXT_SECONDARY,
                             ),
-                            campo_monto.control, dropdown_tipo_pago, campo_fecha,
+                            campo_monto.control, campo_fecha, campo_descripcion,
                         ],
                         tight=True, spacing=ESPACIADO,
                     ),
@@ -1035,7 +981,6 @@ def build(
             valor_columna=_valor_columna,
             clave_orden=_clave_orden,
             texto_busqueda=lambda g: f"{_concepto(g)} {g['pagador'] or ''} {g['category_name'] or ''}",
-            fila_atenuada=lambda g: g["estado"] == "saldado",
             on_eliminar=_eliminar,
             avisos_eliminar=lambda filas: "EL MOVIMIENTO O LA COMPRA DE ORIGEN NO SE BORRA",
             acciones_barra=[

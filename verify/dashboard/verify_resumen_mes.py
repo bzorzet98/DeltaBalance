@@ -43,7 +43,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from verify._dummy_db import crear_dummy_db
 from db.database import DatabaseManager
 from repositories.cuentas_repository import CuentasRepository
-from repositories.gastos_compartidos_repository import GastosCompartidosRepository
 from repositories.transacciones_repository import TransaccionesRepository
 from services.dashboard_service import (
     CATEGORIAS_AHORRO,
@@ -187,7 +186,6 @@ def main() -> None:
 
     # --- Escenario: compartidos y deudas ---
     compartidos = SharedExpensesService(manager)
-    gastos_repo = GastosCompartidosRepository(manager)
     hogar = compartidos.create_hogar(nombre_creador_local="BRUNO", nombre_hogar="CASA")
     compartidos.join_hogar(hogar.data["codigo_invitacion"], "NOELIA")
 
@@ -195,15 +193,17 @@ def main() -> None:
         return compartidos.add_shared_expense(
             hogar_id=hogar.entity_id, pagador=pagador, origen_tipo="transaccion", origen_id=origen_id,
             categoria_id=categoria(subcategoria), monto_base_minor=base_minor, coeficiente_deuda=50.0, fecha=fecha,
+            moneda_codigo=ars,  # los orígenes de NOELIA no están en esta base
         ).entity_id
 
     compartido("BRUNO", tx_compartida, "SUPERMERCADO", 2000000, "2026-10-04")       # NOELIA le debe 10.000
     compartido("NOELIA", "tx-noelia-1", "HOGAR", 5700000, "2026-10-10")             # BRUNO le debe 28.500
-    parcial = compartido("NOELIA", "tx-noelia-2", "ALIMENTOS", 3000000, "2026-10-12")  # 15.000, pagó 10.000
-    gastos_repo.actualizar_monto_pendiente(parcial, 500000, "pendiente")
+    compartido("NOELIA", "tx-noelia-2", "ALIMENTOS", 3000000, "2026-10-12")  # 15.000, pagó 10.000
+    # Schema v5: un pago es una fila manual suelta, mismo pagador que el gasto y signo opuesto.
+    compartidos.add_manual_entry(hogar.entity_id, "NOELIA", -1000000, ars, "2026-10-13")   # quedan 5.000 de los 15.000
     compartido("NOELIA", "tx-noelia-3", "HOGAR", 2000000, "2026-09-15")             # septiembre, pendiente
-    saldado = compartido("BRUNO", "tx-bruno-viejo", "HOGAR", 4000000, "2026-08-01")
-    gastos_repo.marcar_saldado(saldado)
+    compartido("BRUNO", "tx-bruno-viejo", "HOGAR", 4000000, "2026-08-01")
+    compartidos.add_manual_entry(hogar.entity_id, "BRUNO", -2000000, ars, "2026-08-05")    # pagado entero
     compartido("NOELIA", "tx-noelia-4", "HOGAR", 9000000, "2026-11-02")             # después del corte
 
     deudas_svc.create("N. RIVERA", "PRÉSTAMO", "me_deben", 47131200, ars, "2026-09-01")
