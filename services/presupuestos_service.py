@@ -27,11 +27,8 @@ compartida (gastos_compartidos con origen_tipo='transaccion'), cuenta solo
 la parte del usuario: el monto menos monto_adeudado_minor (lo que le debe
 el otro miembro — una transacción del Registro la pagó el usuario).
 
-Moneda de un gasto compartido (gastos_compartidos no tiene moneda): la de
-su origen (transacción, compra en cuotas o la compra de la cuota). Si el
-origen no está en esta base — es una transacción del otro miembro, que no
-se sincroniza —, MONEDA_SIN_ORIGEN_CODIGO, el mismo default que muestra la
-pantalla de Gastos compartidos.
+Moneda de un gasto compartido: su columna moneda_codigo (schema v5,
+docs/DATA_MODEL_DECISIONS.md sección 41).
 
 Reglas de dominio (acá, no en el repositorio):
 - Concepto de un fijo: sin espacios de más y en MAYÚSCULAS, no vacío.
@@ -68,15 +65,13 @@ from typing import Any, Optional
 from db.database import DatabaseManager
 from utils.validaciones import recurring_flag, validate_concept, validate_period
 from repositories.categorias_repository import CategoriasRepository
+from repositories.gastos_compartidos_repository import ORIGEN_MANUAL
 from repositories.presupuestos_repository import PresupuestosRepository
 from utils.personas import normalizar_persona
 
 # Ítem especial COMPARTIDOS (ver docstring del módulo).
 CATEGORIA_COMPARTIDOS = "COMPARTIDOS"
 CONCEPTO_COMPARTIDOS = "COMPARTIDOS"
-
-# Moneda de un gasto compartido cuyo origen no está en esta base.
-MONEDA_SIN_ORIGEN_CODIGO = "ARS"
 
 # update(): campos que se pueden cambiar según el tipo.
 CAMPOS_EDITABLES = {
@@ -362,8 +357,9 @@ class PresupuestosService:
         """
         Lo que el usuario debe por los gastos compartidos del mes (por su
         fecha) que pagó el otro miembro: suma de monto_adeudado_minor de los
-        gastos con pagador ≠ usuario_local, en esa moneda (la del origen;
-        MONEDA_SIN_ORIGEN_CODIGO si el origen no está en esta base).
+        gastos con pagador ≠ usuario_local, en esa moneda (su moneda_codigo).
+        Solo los gastos con origen: una fila manual (un pago, un ajuste —
+        schema v5) mueve la deuda, no es gasto del mes.
 
         Raises:
             PresupuestoError si falta usuario_local (sin él no se sabe qué
@@ -374,19 +370,13 @@ class PresupuestosService:
             raise PresupuestoError("FALTA EL USUARIO LOCAL: NO SE PUEDE SABER QUÉ GASTOS COMPARTIDOS PAGÓ EL OTRO.")
         mes, anio = self._periodo(mes, anio)
         inicio, fin = self._rango_mes(mes, anio)
-        sin_origen = self._db.obtener_moneda_por_codigo(MONEDA_SIN_ORIGEN_CODIGO)
         filas = self._db.fetchall(
-            """
-            SELECT g.pagador, g.monto_adeudado_minor,
-                   COALESCE(t.moneda_codigo, cc.moneda_codigo, ccq.moneda_codigo, ?) AS moneda_codigo
+            f"""
+            SELECT g.pagador, g.monto_adeudado_minor, g.moneda_codigo
             FROM gastos_compartidos g
-            LEFT JOIN transacciones t    ON g.origen_tipo = 'transaccion'   AND t.id = g.origen_id
-            LEFT JOIN compras_cuotas cc  ON g.origen_tipo = 'compra_cuotas' AND cc.id = g.origen_id
-            LEFT JOIN cuotas_credito q   ON g.origen_tipo = 'cuota_credito' AND q.id = g.origen_id
-            LEFT JOIN compras_cuotas ccq ON ccq.id = q.compra_id
-            WHERE g.fecha >= ? AND g.fecha < ?;
+            WHERE g.fecha >= ? AND g.fecha < ? AND g.origen_tipo != '{ORIGEN_MANUAL}';
             """,
-            (sin_origen["codigo"] if sin_origen is not None else None, inicio, fin),
+            (inicio, fin),
         )
         return sum(
             fila["monto_adeudado_minor"] for fila in filas

@@ -1814,3 +1814,160 @@ escrita con `moneda_id`, porque corre sobre bases v0.
 
 Verify: `verify/schema/verify_user_version.py`, casos I (v2 → v3 con datos), J (ids que no
 coinciden) y K (traducción de la sync), más la comparación foto vs. migraciones desde v0.
+
+## 40. Migración v4: sin `autotransferencias` — ✅ implementado
+
+Pedido explícito del usuario, siguiendo `docs/DATA_MODEL_TARGET.md`. Se elimina la tabla
+de vínculo `autotransferencias` (§13). Las dos patas de una transferencia son
+transacciones independientes, sin `cuenta_destino_id` ni ninguna otra columna que las una.
+
+**Migración** (`_migrar_a_v4()` en `db/schema_migrations.py`, `VERSION_SCHEMA = 4`):
+
+- `DROP TABLE IF EXISTS autotransferencias` (con sus dos índices).
+- Borra de `sync_cambios` lo que hubiera de esa tabla. No debería haber nada: nunca
+  estuvo en `TABLAS_SINCRONIZADAS`.
+- Todo en una transacción.
+- Antes deja en el log cuántos vínculos había. Las transacciones no se tocan: lo único
+  que se pierde es el vínculo, que queda en el backup previo
+  (`*_backup_antes_migracion_v3_*.db`).
+- Ninguna tabla, vista ni trigger dependía de ella.
+
+**Código:**
+
+- `TransactionService.create_transfer()` sigue creando las dos transacciones en una
+  sola transacción de base: si falla la segunda, no queda la primera. Ya no escribe el
+  vínculo. Las dos patas llevan `tag = TAG_AUTOTRANSFERENCIA` (`"autotransferencia"`,
+  que ya se usaba).
+- `TransactionService.get_delete_warnings()`: `es_autotransferencia` sale del tag de la
+  transacción, no de la tabla. Así la UI sigue avisando que "la otra pata no se borra"
+  sin ningún cambio en `ui/`.
+  - Se quitó `transaccion_par_id`: sin vínculo no se puede saber cuál es la otra pata.
+    La UI no lo usaba.
+  - Límite: si alguien edita el tag de una pata, deja de reconocerse como
+    autotransferencia.
+- Se eliminó `TransaccionesRepository.crear_autotransferencia()`.
+- La categoría MOVIMIENTO CAPITAL · AUTOTRANSFERENCIA no cambia: es una categoría, no
+  la tabla.
+
+Verify: `verify/schema/verify_user_version.py` caso L (v3 → v4 con un vínculo). Se
+adaptaron `verify_transaction_service.py` (las patas con su tag, y la atomicidad
+haciendo fallar la segunda pata) y `verify_get_delete_warnings.py` (aviso por tag, y
+borrar una pata no toca la otra).
+
+## 41. Migración v5: gastos compartidos como libro de movimientos — ✅ implementado
+
+Pedido explícito del usuario, siguiendo `docs/DATA_MODEL_TARGET.md`: `gastos_compartidos`
+funciona como `deudas`. Cada fila es un movimiento con su signo y su moneda, ninguna
+apunta a otra, y el saldo es `SUM(monto_adeudado_minor)`.
+
+**Cambios de schema:**
+
+- `gastos_compartidos` pierde `estado` y `monto_pendiente_minor`.
+- `gasto_compartido_pagos` se elimina.
+- `origen_tipo` acepta `'manual'`, que pasa a ser su DEFAULT. `origen_id` y
+  `categoria_id` aceptan NULL: una fila manual no tiene ninguno de los dos.
+- `moneda_codigo` NOT NULL → `monedas(codigo)`. Antes se deducía del origen en cada
+  lectura.
+
+**Un pago es una fila manual suelta** (decisión del usuario):
+
+- `origen_tipo = 'manual'`, `origen_id` y `categoria_id` NULL. No dice qué gasto paga.
+- `pagador` y `moneda_codigo` = los del gasto que se está pagando.
+- `monto_base_minor = monto_adeudado_minor` = el monto con el **signo opuesto** al del
+  gasto, `coeficiente_deuda = 100`.
+
+Con ese pagador dan bien las dos lecturas del saldo: la del hogar (`SUM` de todas las
+filas) y la neta por miembro de la pantalla (signo según quién pagó).
+
+**No hay pendiente ni estado por gasto**, y ninguna regla bloquea editar o borrar una
+fila: no quedan dependencias entre filas (CLAUDE.md §4, "sin dependencias con estado
+propio generado"). El usuario es responsable de los signos. Borrar un gasto no borra sus
+pagos.
+
+**Diseño descartado.** Una primera versión de v5, que nunca se commiteó, guardaba el pago
+como `origen_tipo = 'pago'` con `origen_id` = el gasto, calculaba un pendiente por gasto
+(`pendiente_de()`, `pendiente_minor`) y bloqueaba editar o borrar un gasto con pagos
+(`registrar_pago()`). Se reemplazó por las filas sueltas para que compartidos y deudas
+funcionen igual.
+
+**Migración** (`_migrar_a_v5()`, `VERSION_SCHEMA = 5`). En una transacción, con
+`PRAGMA foreign_keys = OFF` mientras dura:
+
+1. Las vistas salen. Vuelven al final; `vw_saldo_neto_hogar`, con la definición nueva.
+2. La tabla nueva recibe los gastos con su moneda: la de su origen, o ARS si el origen no
+   está en esta base (una transacción del otro miembro del hogar no se sincroniza). Los
+   de moneda resuelta quedan con `sincronizado_en` NULL, para que se suban; los de moneda
+   por defecto conservan el suyo, para no pisar Supabase con una moneda adivinada.
+3. Cada pago pasa a ser una fila manual:
+   - mismo id que el pago, así las bases de los dos miembros convergen a las mismas filas;
+   - `hogar_id`, `pagador` y moneda de su gasto, signo opuesto al del gasto;
+   - `descripcion` = las notas del pago, o `'PAGO'`; fecha y `creada_en`, las del pago;
+   - `sincronizado_en` con el mismo criterio que los gastos.
+4. Se borran `gasto_compartido_pagos`, lo suyo en `sync_cambios` y la tabla vieja.
+   Después, el rename.
+5. Se rehacen los índices y triggers, salvo el índice sobre `estado`.
+6. `foreign_key_check` antes del COMMIT.
+
+Avisa por el log si hay pagos de un gasto que no existe (no se convierten), gastos con la
+moneda por defecto o gastos cuyo `monto_pendiente_minor` guardado no coincidía con el
+adeudado menos sus pagos. Se pierden `tipo_pago`, `transaccion_id` y el vínculo de cada
+pago con su gasto; quedan en el backup previo (`*_backup_antes_migracion_v<N>_*.db`).
+
+**Código:**
+
+- **`SharedExpensesService.add_manual_entry(hogar_id, pagador, monto_minor,
+  moneda_codigo, fecha, descripcion=None)`** reemplaza a `aplicar_pago()` y
+  `settle_expense()`. Guarda el monto tal cual, con el signo que recibe.
+- **`add_shared_expense()`** toma la moneda del origen, o la recibe en `moneda_codigo`.
+  Rechaza `origen_tipo = 'manual'`.
+- **`update_shared_expense()` / `delete_shared_expense()`** aceptan cualquier fila.
+- **`list_shared_expenses()`** devuelve todas las filas, sin límite de cantidad, con la
+  moneda de cada una. `date_from` / `date_to` acotan el período.
+- **Repositorios:** `GastosCompartidosRepository` pierde el filtro por `estado`,
+  `marcar_saldado()` y `actualizar_monto_pendiente()`. Se eliminó
+  `repositories/gasto_compartido_pagos_repository.py`.
+- **Dashboard, snapshots y presupuestos:** los saldos suman todas las filas; las manuales
+  no cuentan como gasto por categoría ni del mes.
+- **Sync:** `gasto_compartido_pagos` sale de `TABLAS_SINCRONIZADAS` y
+  `TABLAS_COMPARTIDAS`. Sus filas viejas en Supabase se ignoran.
+- **UI** (`ui/screens/gastos_compartidos.py`): sin columna Estado. "Registrar pago" arma
+  la fila manual a partir del gasto seleccionado. El saldo neto suma, en vivo, todas las
+  filas hasta el cierre del mes elegido.
+
+**Compatibilidad entre instalaciones (decisión del usuario: se actualizan juntas).**
+Una instalación en v4 no acepta filas `'manual'` (su CHECK), y los pagos que cargue no le
+llegan a una en v5. Las dos bases del hogar tienen que pasar a v5 a la vez.
+
+**Categoría que no se puede traducir (sync, decisión del usuario).** Como `categoria_id` ahora acepta NULL, un gasto del otro
+miembro cuya categoría no se puede traducir (una fila subida sin `_referencias`) entra
+sin categoría en vez de dar error, por la regla general de `sync/referencias.py` (paso 3).
+Es preferible ver el gasto y el saldo correcto que no verlo. Cuando su autor corre la
+reparación, la categoría llega.
+
+Verify: `verify/schema/verify_user_version.py` caso M (v4 → v5: pago parcial, gasto
+negativo, saldado, en USD y pago huérfano), más la comparación foto vs. migraciones desde
+v0; `verify/hogares_gastos_compartidos/` y `verify/sync/verify_referencias_compartidas.py`.
+
+---
+
+## 42. Sync: filas rechazadas al bajar — ✅ implementado (sin cambio de schema)
+
+Problema real: en una base recién pasada a v5 faltaban los gastos compartidos nuevos y
+tres tarjetas con todas sus compras y cuotas. Las filas estaban en la otra instalación;
+la bajada las rechazaba, contaba el error y movía la marca igual, así que no se volvían
+a pedir.
+
+- **Gasto sin moneda.** Hasta v4 `gastos_compartidos` no tenía moneda, y lo subido por esas
+  versiones choca con `moneda_codigo NOT NULL`. Al bajarlo (`sync/referencias.py`,
+  `_completar_moneda()`) se usa, en orden: la que ya tiene en esta base, la de su origen,
+  o ARS si el origen es de otra base (mismo criterio que la migración v5). La moneda
+  supuesta no se sube; cuando el autor pasa a v5, la suya la reemplaza.
+- **Tarjeta antes que su cuenta de pago.** `cuentas.cuenta_pago_id` apunta a la misma tabla,
+  y las filas bajan por fecha de subida. Lo que falla por FK se reintenta al terminar su
+  tabla, antes de seguir con las que dependen de ella.
+- **Recuperación.** La primera sync completa con esta versión baja todo de nuevo, una vez por
+  base, con last-write-wins normal (`REPARACION_RECHAZADAS` en `sync_estado`).
+
+Una fila que se rechaza por otro motivo sigue contando como error y no frena la marca.
+
+Verify: `verify/sync/verify_filas_rechazadas.py`.

@@ -25,9 +25,9 @@ de ese archivo.
 `DatabaseManager.inicializar()` (`db/database.py`) lee `PRAGMA user_version`:
 
 - **Base nueva** (sin tablas): `schema.sql` → `sembrar_brokers()` →
-  `preparar_sync()` → `seed.sql` (solo si el archivo no existía) → `user_version = 3`
+  `preparar_sync()` → `seed.sql` (solo si el archivo no existía) → `user_version = 5`
   (`schema.sql` ya la marca él mismo).
-- **`user_version` menor que 3**: backup del archivo y las migraciones que falten, en
+- **`user_version` menor que 5**: backup del archivo y las migraciones que falten, en
   orden, marcando la versión al terminar cada una:
   - **v0 → v1 (baseline)**: la cadena de abajo, una sola vez (§37 de
     `DATA_MODEL_DECISIONS.md`);
@@ -35,7 +35,12 @@ de ese archivo.
     `activo_objetivos` (§38).
   - **v2 → v3**: `monedas` con `codigo` de PK; todo `moneda_id INTEGER` pasa a
     `moneda_codigo TEXT → monedas(codigo)` (§39).
-- **`user_version = 3`**: ninguna migración.
+  - **v3 → v4**: borra `autotransferencias`; las dos patas de una transferencia
+    quedan como transacciones independientes (§40).
+  - **v4 → v5**: `gastos_compartidos` sin `estado` ni `monto_pendiente_minor`; cada
+    pago pasa a ser una fila `origen_tipo = 'manual'`, sin vínculo con su gasto; cada
+    fila lleva su `moneda_codigo`; se borra `gasto_compartido_pagos` (§41).
+- **`user_version = 5`**: ninguna migración.
 - **Siempre**, al final: `preparar_sync()`.
 
 La baseline (`_migrar_a_v1()` en `db/schema_migrations.py`) corre, en este orden:
@@ -68,10 +73,10 @@ La baseline (`_migrar_a_v1()` en `db/schema_migrations.py`) corre, en este orden
 El `seed.sql` (monedas, categorías y la cuenta "Caja Efectivo") ya no forma parte de
 esta cadena: solo corre al crear una base nueva.
 
-**Inventario (v2, igual en v3):** 33 tablas, todas en `schema.sql`. Además hay 3 vistas, 25 índices
-explícitos, 7 triggers `updated_en` y 63 triggers de sync (3 por cada una de las 21
-tablas sincronizadas; estos últimos, solo de `preparar_sync()`). En v1 eran 37 tablas,
-28 índices y 66 triggers de sync. En `schema_v0.sql` había 30 tablas; las otras 7 las
+**Inventario (v5):** 31 tablas, todas en `schema.sql`. Además hay 3 vistas, 21 índices
+explícitos, 7 triggers `updated_en` y 60 triggers de sync (3 por cada una de las 20
+tablas sincronizadas; estos últimos, solo de `preparar_sync()`). En v4 eran 32 tablas
+y 23 índices; en v2/v3, 33 tablas y 25 índices; en v1, 37 tablas, 28 índices y 66 triggers de sync. En `schema_v0.sql` había 30 tablas; las otras 7 las
 crea la baseline.
 
 ---
@@ -190,7 +195,11 @@ los saldos.
 
 #### `autotransferencias`
 
-Vincula las dos patas de una transferencia entre cuentas propias: el egreso en la
+> **Eliminada en v4** (`DATA_MODEL_DECISIONS.md` §40): las dos patas son transacciones
+> independientes con `tag = 'autotransferencia'`. Queda documentada porque una base en
+> v3 o anterior, o un backup, todavía la tiene.
+
+Vinculaba las dos patas de una transferencia entre cuentas propias: el egreso en la
 cuenta de origen y el ingreso en la de destino.
 
 | Columna | Tipo | Constraints | Notas |
@@ -621,32 +630,40 @@ PRIMARY KEY (`hogar_id`, `usuario_local`). Su clave de sync es
 
 #### `gastos_compartidos` ⇅
 
-Un gasto que pagó un miembro y que otro debe en parte. Apunta a su origen: una
-transacción, una compra en cuotas o una cuota.
+> **Forma de v5** (`DATA_MODEL_DECISIONS.md` §41). Hasta v4 tenía además `estado` y
+> `monto_pendiente_minor`, no tenía `moneda_codigo`, y los pagos iban en
+> `gasto_compartido_pagos`.
+
+Libro de movimientos del hogar, como `deudas`: cada fila tiene su signo y su moneda, y
+ninguna apunta a otra. Un gasto apunta a su origen (una transacción, una compra en cuotas
+o una cuota). Una fila manual, por ejemplo un pago, no tiene origen ni categoría: lleva el
+pagador del gasto y el signo opuesto. El saldo es `SUM(monto_adeudado_minor)`.
 
 | Columna | Tipo | Constraints | Notas |
 | --- | --- | --- | --- |
 | `id` | TEXT | PK UUID | |
 | `hogar_id` | TEXT | NOT NULL → `hogares` | |
 | `pagador` | TEXT | NOT NULL | Es un string, no hay FK. |
-| `origen_tipo` | TEXT | NOT NULL CHECK IN (`transaccion`, `compra_cuotas`, `cuota_credito`) | |
-| `origen_id` | TEXT | NOT NULL | Referencia polimórfica, sin FK. |
-| `categoria_id` | TEXT | NOT NULL → `categorias` | |
+| `origen_tipo` | TEXT | NOT NULL DEFAULT `'manual'` CHECK IN (`transaccion`, `compra_cuotas`, `cuota_credito`, `manual`) | |
+| `origen_id` | TEXT | | Referencia polimórfica, sin FK. NULL en una fila manual. |
+| `categoria_id` | TEXT | → `categorias` | NULL en una fila manual. |
+| `moneda_codigo` | TEXT | NOT NULL → `monedas(codigo)` | La del origen, al crear la fila. |
 | `monto_base_minor` | INTEGER | NOT NULL | Ya con el reintegro descontado. |
 | `coeficiente_deuda` | REAL | NOT NULL CHECK(`>= 0 AND <= 100`) | Es un porcentaje, pero REAL y no en bp. |
-| `monto_adeudado_minor` | INTEGER | NOT NULL | El original, inmutable. **Puede ser negativo.** |
+| `monto_adeudado_minor` | INTEGER | NOT NULL | Base × coeficiente. **Puede ser negativo** (un reintegro, un pago). |
 | `fecha` | TEXT | NOT NULL ISO | Si el origen es una cuota, es la fecha de esa cuota. |
 | `descripcion` | TEXT | | |
-| `estado` | TEXT | NOT NULL DEFAULT `'pendiente'` CHECK IN (`pendiente`, `saldado`) | |
 | `sincronizado_en` | TEXT | | Ya viene en `schema.sql`, sin DEFAULT. |
 | `creada_en` | TEXT | ahora | |
 | `updated_en` | TEXT | ahora | Trigger `trg_gastos_compartidos_updated` |
-| `monto_pendiente_minor` † | INTEGER | NOT NULL DEFAULT 0 | El backfill lo iguala a `monto_adeudado_minor`. Lo reducen los pagos (§20). |
 
-Índices: `hogar_id`, (`origen_tipo`, `origen_id`), `estado`. No tiene moneda propia:
-la toma del origen (§21).
+Índices: `hogar_id`, (`origen_tipo`, `origen_id`).
 
 #### `gasto_compartido_pagos` ⇅
+
+> **Eliminada en v5** (`DATA_MODEL_DECISIONS.md` §41): cada pago pasó a ser una fila de
+> `gastos_compartidos` con `origen_tipo = 'manual'`. Queda documentada porque una base en v4 o anterior, o un
+> backup, todavía la tiene.
 
 Pagos parciales que reducen el pendiente de un gasto compartido (§20).
 
@@ -731,7 +748,7 @@ UNIQUE (`entidad_persona`, `tab`, `moneda_id`, `mes`, `anio`).
 
 #### `compartidos_mensuales` — creada por `MIGRACIONES_TABLA`
 
-Caché del pendiente de gastos compartidos por hogar, pagador y moneda al cierre de
+Caché del saldo de gastos compartidos por hogar, pagador y moneda al cierre de
 cada mes.
 
 | Columna | Tipo | Constraints | Notas |
@@ -823,7 +840,7 @@ UNIQUE (`activo_id`, `objetivo_id`). Índice: `objetivo_id`.
 | --- | --- | --- |
 | `vw_balance_cuentas` | Saldo por (cuenta, moneda) = `saldo_inicial_minor` + Σ transacciones no eliminadas. `ingreso` suma, `egreso` resta y `movimiento` suma. | `CuentasRepository.obtener_saldo()` |
 | `vw_cuotas_pendientes` | Cuotas con `estado != 'pagado'` y el concepto de su compra. | Solo `verify/` |
-| `vw_saldo_neto_hogar` | Σ `monto_pendiente_minor` de los gastos `pendiente`, por hogar. Se rehace con `DROP` + `CREATE` en cada arranque. | `GastosCompartidosRepository` |
+| `vw_saldo_neto_hogar` | Σ `monto_adeudado_minor` de todas las filas, por hogar (desde v5). Se rehace con `DROP` + `CREATE` en cada arranque. | `GastosCompartidosRepository` |
 
 **Triggers `updated_en`** (`schema.sql`): `AFTER UPDATE` pone `updated_en =
 CURRENT_TIMESTAMP` en `cuentas`, `transacciones`, `empleos`, `activos_financieros`,
@@ -870,7 +887,7 @@ cuentas ◄── cuentas.cuenta_pago_id            (autorreferencia)
 categorias ◄── transacciones.categoria_id
            ◄── compras_cuotas.categoria_id
            ◄── presupuestos.categoria_id      (nullable)
-           ◄── gastos_compartidos.categoria_id
+           ◄── gastos_compartidos.categoria_id (nullable)
 
 transacciones ◄── autotransferencias.transaccion_salida_id
               ◄── autotransferencias.transaccion_entrada_id
@@ -981,7 +998,7 @@ saldo de una persona es `SUM(deudas.monto_minor)` de su tab.
 - **Totales que sí se guardan** (no son saldos de cuenta, pero conviene saberlo):
   - `resumenes_tarjeta.monto_consumos_minor`, `monto_impuestos_minor` y
     `porcentaje_impuesto_bp` se consolidan al cerrar el resumen;
-  - `gastos_compartidos.monto_pendiente_minor` lo bajan los pagos parciales;
+  - `gastos_compartidos.monto_adeudado_minor` queda fijo al compartir, aunque cambie el origen;
   - `presupuestos.monto_real_minor` de los fijos se carga a mano;
   - los importes de `recibos_sueldo`.
 
@@ -1161,7 +1178,7 @@ corrigió nada.
   computadora, las dos patas de una transferencia llegan sin el vínculo que las une.
 - **Hay montos sin moneda propia.** `objetivos_ahorro.monto_meta_minor` no dice en
   qué moneda está, y sin moneda no se sabe cuántos decimales tiene.
-  `gastos_compartidos` toma la moneda de su origen; eso está documentado en §21.
+  `gastos_compartidos` la tomaba de su origen hasta v4 (§21); desde v5 tiene `moneda_codigo` (§41).
 - **Hay tablas con service pero sin pantalla y sin sync.** `empleos`,
   `recibos_sueldo`, `descuentos_programados`, `prestamos` y `cuotas_prestamo`
   tienen repositorio y service (`EmpleosService`, `LoansService`), pero nada de

@@ -71,16 +71,23 @@ def nombres_columnas(conn, tabla: str) -> list[str]:
 #   → sus columnas ya no existen, se saltean.
 # - v3 renombró toda columna moneda_id (INTEGER → monedas.id) a moneda_codigo
 #   (TEXT → monedas.codigo) → se chequea moneda_codigo.
+# - v5 borró gastos_compartidos.monto_pendiente_minor (junto con `estado` y la
+#   tabla gasto_compartido_pagos: un pago es ahora una fila más de
+#   gastos_compartidos y el pendiente se calcula, DATA_MODEL_DECISIONS.md
+#   sección 41) → esa columna ya no existe, se saltea.
 TABLAS_BORRADAS_POST_BASELINE = {"resumen_cargos_extra"}
 COLUMNAS_RENOMBRADAS_POST_BASELINE = {"moneda_id": "moneda_codigo"}
+COLUMNAS_BORRADAS_POST_BASELINE = {("gastos_compartidos", "monto_pendiente_minor")}
 
 
 def columnas_migradas_actuales() -> list[tuple[str, str]]:
     """(tabla, columna) de cada entrada de MIGRACIONES_COLUMNA, con el nombre
-    que tiene en el schema actual; omite las de tablas ya borradas."""
+    que tiene en el schema actual; omite las de tablas o columnas ya borradas."""
     resultado = []
     for migracion in MIGRACIONES_COLUMNA:
         if migracion.tabla in TABLAS_BORRADAS_POST_BASELINE:
+            continue
+        if (migracion.tabla, migracion.columna) in COLUMNAS_BORRADAS_POST_BASELINE:
             continue
         columna = COLUMNAS_RENOMBRADAS_POST_BASELINE.get(migracion.columna, migracion.columna)
         resultado.append((migracion.tabla, columna))

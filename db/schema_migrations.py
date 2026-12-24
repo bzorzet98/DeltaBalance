@@ -1209,9 +1209,10 @@ def aplicar_migraciones_columna(conn: sqlite3.Connection, exigir_uuid: bool = Tr
 # 1. La columna sincronizado_en (cuándo se subió o bajó la fila por última
 #    vez) en cada tabla de TABLAS_SINCRONIZADAS — las 10 del pedido más las
 #    que dependen de ellas (cuentas_saldos, cuotas_credito,
-#    resumenes_tarjeta, tarjetas_config, tarjetas_resumenes,
-#    gasto_compartido_pagos: sin ellas, en Supabase una compra quedaría sin
-#    sus cuotas y una cuenta sin sus saldos), y las de Ahorros (brokers,
+#    resumenes_tarjeta, tarjetas_config, tarjetas_resumenes: sin ellas, en
+#    Supabase una compra quedaría sin sus cuotas y una cuenta sin sus
+#    saldos; gasto_compartido_pagos salió en v5, al eliminarse la tabla —
+#    _migrar_a_v5()), y las de Ahorros (brokers,
 #    activos_financieros, objetivos_ahorro, movimientos_activo,
 #    asignaciones; activo_objetivos salió en v2, al eliminarse la tabla —
 #    _migrar_a_v2()). Va en MIGRACIONES_COLUMNA_SYNC
@@ -1270,8 +1271,9 @@ TABLAS_SINCRONIZADAS: list[str] = [
     "asignaciones",
     "hogares",
     "hogar_miembros",
+    # Desde v5 los pagos de un gasto compartido son filas de esta misma
+    # tabla (gasto_compartido_pagos se eliminó: _migrar_a_v5()).
     "gastos_compartidos",
-    "gasto_compartido_pagos",
 ]
 
 # Tablas cuya clave primaria no es `id` (la de la versión actual del schema:
@@ -1420,7 +1422,7 @@ def preparar_sync(conn: sqlite3.Connection) -> None:
 
 # Versión que deja db/schema.sql en una base nueva (el archivo también la
 # marca con su propio PRAGMA user_version: subir los dos juntos).
-VERSION_SCHEMA = 3
+VERSION_SCHEMA = 5
 
 # db/schema.sql tal como estaba antes del versionado (congelado). Solo lo usa
 # la baseline.
@@ -1711,11 +1713,271 @@ def _migrar_a_v3(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON;")
 
 
+# =============================================================
+# v4: SIN autotransferencias (docs/DATA_MODEL_DECISIONS.md sección 40)
+# =============================================================
+
+def _migrar_a_v4(conn: sqlite3.Connection) -> None:
+    """
+    v3 → v4: elimina la tabla autotransferencias (con sus índices). Las dos
+    patas de una transferencia ya son filas de `transacciones` con todos
+    sus datos; lo único que se pierde es el vínculo entre ellas (queda en
+    el backup previo a la migración — se avisa por el log cuántos había).
+    Desde v4 TransactionService.create_transfer() las crea independientes,
+    y get_delete_warnings() reconoce una pata por su tag. También borra lo
+    que hubiera de la tabla en sync_cambios (no estaba en
+    TABLAS_SINCRONIZADAS, así que no debería haber nada). Todo en UNA
+    transacción. Ninguna tabla tiene una FK hacia autotransferencias, y
+    ninguna vista ni trigger la usa.
+    """
+    conn.commit()
+    if _existe_tabla(conn, "autotransferencias"):
+        vinculos = conn.execute("SELECT COUNT(*) FROM autotransferencias;").fetchone()[0]
+        if vinculos:
+            logger.warning(
+                "Migración v4: se elimina autotransferencias con %d vínculo(s); las transacciones quedan "
+                "(el vínculo, en el backup previo).",
+                vinculos,
+            )
+    conn.execute("BEGIN;")
+    try:
+        conn.execute("DROP TABLE IF EXISTS autotransferencias;")
+        if _existe_tabla(conn, "sync_cambios"):
+            conn.execute("DELETE FROM sync_cambios WHERE tabla = 'autotransferencias';")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# =============================================================
+# v5: GASTOS COMPARTIDOS COMO LIBRO DE MOVIMIENTOS (docs/DATA_MODEL_DECISIONS.md sección 41)
+# =============================================================
+# gastos_compartidos pasa a funcionar como deudas (decisión del usuario):
+# cada fila es un movimiento con su signo y su moneda, y ninguna apunta a
+# otra. Cambios de la tabla: sin `estado` ni `monto_pendiente_minor`;
+# origen_tipo acepta 'manual' (y es su DEFAULT), con origen_id y
+# categoria_id NULL — una fila cargada a mano: un pago, un ajuste —; y
+# moneda_codigo NOT NULL (antes se deducía del origen en cada lectura).
+# gasto_compartido_pagos se elimina.
+#
+# moneda_codigo de cada gasto: la de su origen (la transacción, la compra o
+# la compra de la cuota). Si el origen no está en esta base — una
+# transacción del otro miembro del hogar, que no se sincroniza —,
+# MONEDA_SIN_ORIGEN_V5 (el mismo default que ya mostraban la pantalla y los
+# reportes). Las filas con la moneda resuelta quedan con sincronizado_en
+# NULL, así la base que conoce el origen sube la moneda correcta y la otra
+# la baja; las de moneda por defecto conservan su sincronizado_en (no pisan
+# Supabase con una moneda adivinada).
+#
+# Cada pago pasa a ser una fila manual SUELTA:
+#   id = el del pago (las bases de los dos miembros, que tienen los mismos
+#     pagos, convergen a las mismas filas);
+#   origen_tipo 'manual', origen_id y categoria_id NULL;
+#   hogar_id, pagador y moneda_codigo = los de su gasto (decisión del
+#     usuario: el pagador DEL GASTO, así el neto por miembro de la UI —
+#     signo según el pagador — y el saldo del hogar — SUM de todo — dan bien
+#     los dos);
+#   monto_base_minor = monto_adeudado_minor = el aplicado con el signo
+#     OPUESTO al del gasto (siempre achicaba la deuda hacia 0), coeficiente
+#     100; descripcion = las notas del pago o 'PAGO'; fecha y creada_en las
+#     del pago; sincronizado_en como los gastos (NULL si la moneda se
+#     resolvió).
+# Se pierden tipo_pago, transaccion_id y el vínculo con su gasto (quedan en
+# el backup).
+
+MONEDA_SIN_ORIGEN_V5 = "ARS"
+
+DDL_GASTOS_COMPARTIDOS_V5 = f"""
+CREATE TABLE gastos_compartidos_v5 (
+    id                              TEXT PRIMARY KEY NOT NULL DEFAULT {UUID_V4_SQL},
+    hogar_id                        TEXT NOT NULL REFERENCES hogares(id),
+    pagador                         TEXT NOT NULL,
+    origen_tipo                     TEXT NOT NULL DEFAULT 'manual'
+                                    CHECK(origen_tipo IN ('transaccion', 'compra_cuotas', 'cuota_credito', 'manual')),
+    origen_id                       TEXT,
+    categoria_id                    TEXT REFERENCES categorias(id),
+    moneda_codigo                   TEXT NOT NULL REFERENCES monedas(codigo),
+    monto_base_minor                INTEGER NOT NULL,
+    coeficiente_deuda               REAL NOT NULL
+                                    CHECK(coeficiente_deuda >= 0 AND coeficiente_deuda <= 100),
+    monto_adeudado_minor            INTEGER NOT NULL,
+    fecha                           TEXT NOT NULL CHECK(fecha GLOB '????-??-??'),
+    descripcion                     TEXT,
+    sincronizado_en                 TEXT,
+    creada_en                       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_en                      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+COLUMNAS_GASTOS_COMPARTIDOS_V5 = (
+    "id", "hogar_id", "pagador", "origen_tipo", "origen_id", "categoria_id", "moneda_codigo", "monto_base_minor",
+    "coeficiente_deuda", "monto_adeudado_minor", "fecha", "descripcion", "sincronizado_en", "creada_en", "updated_en",
+)
+
+# La moneda del origen del gasto `g` (NULL si el origen no está en esta base).
+_JOINS_ORIGEN_V5 = """
+LEFT JOIN transacciones t    ON g.origen_tipo = 'transaccion'   AND t.id = g.origen_id
+LEFT JOIN compras_cuotas cc  ON g.origen_tipo = 'compra_cuotas' AND cc.id = g.origen_id
+LEFT JOIN cuotas_credito q   ON g.origen_tipo = 'cuota_credito' AND q.id = g.origen_id
+LEFT JOIN compras_cuotas ccq ON ccq.id = q.compra_id
+"""
+_MONEDA_ORIGEN_V5 = "COALESCE(t.moneda_codigo, cc.moneda_codigo, ccq.moneda_codigo)"
+
+SQL_GASTOS_A_V5 = f"""
+INSERT INTO gastos_compartidos_v5 ({", ".join(COLUMNAS_GASTOS_COMPARTIDOS_V5)})
+SELECT g.id, g.hogar_id, g.pagador, g.origen_tipo, g.origen_id, g.categoria_id,
+       COALESCE({_MONEDA_ORIGEN_V5}, '{MONEDA_SIN_ORIGEN_V5}'),
+       g.monto_base_minor, g.coeficiente_deuda, g.monto_adeudado_minor, g.fecha, g.descripcion,
+       CASE WHEN {_MONEDA_ORIGEN_V5} IS NULL THEN g.sincronizado_en END,
+       g.creada_en, g.updated_en
+FROM gastos_compartidos g
+{_JOINS_ORIGEN_V5};
+"""
+
+SQL_GASTOS_SIN_MONEDA_V5 = f"SELECT COUNT(*) FROM gastos_compartidos g {_JOINS_ORIGEN_V5} WHERE {_MONEDA_ORIGEN_V5} IS NULL;"
+
+# Signo de la fila de un pago: el opuesto al del gasto que pagaba.
+_SIGNO_PAGO_V5 = "(CASE WHEN g.monto_adeudado_minor < 0 THEN 1 ELSE -1 END) * ABS(p.monto_aplicado_minor)"
+
+
+def _sql_pagos_a_v5(con_sincronizado: bool) -> str:
+    """
+    Los pagos como filas manuales (ver el bloque de arriba). Sin la columna
+    sincronizado_en en gasto_compartido_pagos (una base que llegó a v4 sin
+    sincronizar esa tabla), los de moneda por defecto quedan NULL igual.
+    """
+    sincronizado = f"CASE WHEN {_MONEDA_ORIGEN_V5} IS NULL THEN p.sincronizado_en END" if con_sincronizado else "NULL"
+    return f"""
+INSERT INTO gastos_compartidos_v5 ({", ".join(COLUMNAS_GASTOS_COMPARTIDOS_V5)})
+SELECT p.id, g.hogar_id, g.pagador, 'manual', NULL, NULL,
+       COALESCE({_MONEDA_ORIGEN_V5}, '{MONEDA_SIN_ORIGEN_V5}'),
+       {_SIGNO_PAGO_V5}, 100, {_SIGNO_PAGO_V5}, p.fecha, COALESCE(p.notas, 'PAGO'),
+       {sincronizado}, p.creada_en, p.creada_en
+FROM gasto_compartido_pagos p
+JOIN gastos_compartidos g ON g.id = p.gasto_compartido_id
+{_JOINS_ORIGEN_V5};
+"""
+
+
+# Gastos cuyo pendiente guardado no coincide con el adeudado menos sus pagos
+# (con el mismo signo que la fila nueva de cada pago): se avisa, no frena —
+# desde v5 el saldo sale de sumar las filas, no de ese valor.
+SQL_PENDIENTES_DISTINTOS_V5 = f"""
+SELECT COUNT(*) FROM gastos_compartidos g
+WHERE g.monto_pendiente_minor != g.monto_adeudado_minor + COALESCE((
+    SELECT SUM({_SIGNO_PAGO_V5}) FROM gasto_compartido_pagos p WHERE p.gasto_compartido_id = g.id
+), 0);
+"""
+
+DDL_VW_SALDO_NETO_HOGAR_V5 = """
+CREATE VIEW vw_saldo_neto_hogar AS
+SELECT
+    gc.hogar_id,
+    SUM(gc.monto_adeudado_minor) AS saldo_neto_minor
+FROM gastos_compartidos gc
+GROUP BY gc.hogar_id;
+"""
+
+
+def _migrar_a_v5(conn: sqlite3.Connection) -> None:
+    """
+    v4 → v5 (ver el bloque de arriba). En UNA transacción, con PRAGMA
+    foreign_keys = OFF mientras dura (se reconstruye gastos_compartidos;
+    se vuelve a prender pase lo que pase):
+      1. las vistas salen (vw_saldo_neto_hogar usa las columnas que se van;
+         un RENAME revalida todas) y vuelven al final — esa, con su
+         definición v5 (SUM(monto_adeudado_minor) de todas las filas);
+      2. gastos_compartidos_v5: los gastos con su moneda + una fila manual
+         por pago;
+      3. se borran gasto_compartido_pagos (y lo suyo en sync_cambios) y la
+         tabla vieja, y gastos_compartidos_v5 → gastos_compartidos;
+      4. sus índices y triggers se rehacen, salvo el índice sobre `estado`;
+      5. PRAGMA foreign_key_check antes del COMMIT.
+    Avisa por el log si hay pagos de un gasto que no existe (no se
+    convierten; quedan en el backup), gastos con la moneda por defecto
+    (origen que no está en esta base) o gastos cuyo monto_pendiente_minor
+    guardado no coincidía con el adeudado menos sus pagos.
+    """
+    conn.commit()
+    hay_pagos = _existe_tabla(conn, "gasto_compartido_pagos")
+    if hay_pagos:
+        sueltos = conn.execute(
+            "SELECT COUNT(*) FROM gasto_compartido_pagos p "
+            "WHERE NOT EXISTS (SELECT 1 FROM gastos_compartidos g WHERE g.id = p.gasto_compartido_id);"
+        ).fetchone()[0]
+        if sueltos:
+            logger.warning(
+                "Migración v5: %d pago(s) de un gasto compartido que no existe: no se convierten "
+                "(quedan en el backup previo).",
+                sueltos,
+            )
+    sin_moneda = conn.execute(SQL_GASTOS_SIN_MONEDA_V5).fetchone()[0]
+    distintos = conn.execute(SQL_PENDIENTES_DISTINTOS_V5).fetchone()[0] if hay_pagos else 0
+
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        conn.execute("BEGIN;")
+        try:
+            vistas = [
+                (fila[0], fila[1])
+                for fila in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL;")
+            ]
+            for nombre, _ in vistas:
+                conn.execute(f"DROP VIEW {nombre};")
+            anexos = [
+                fila[0] for fila in conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE tbl_name = 'gastos_compartidos' "
+                    "AND type IN ('index', 'trigger') AND sql IS NOT NULL;"
+                )
+                if "estado" not in fila[0] and "monto_pendiente_minor" not in fila[0]
+            ]
+            conn.execute("DROP TABLE IF EXISTS gastos_compartidos_v5;")  # un resto de un intento anterior, si lo hubiera
+            conn.execute(DDL_GASTOS_COMPARTIDOS_V5)
+            conn.execute(SQL_GASTOS_A_V5)
+            if hay_pagos:
+                conn.execute(_sql_pagos_a_v5("sincronizado_en" in _columnas(conn, "gasto_compartido_pagos")))
+                conn.execute("DROP TABLE gasto_compartido_pagos;")
+            if _existe_tabla(conn, "sync_cambios"):
+                conn.execute("DELETE FROM sync_cambios WHERE tabla = 'gasto_compartido_pagos';")
+            conn.execute("DROP TABLE gastos_compartidos;")
+            conn.execute("ALTER TABLE gastos_compartidos_v5 RENAME TO gastos_compartidos;")
+            for ddl in anexos:
+                conn.execute(ddl)
+            for nombre, sql in vistas:
+                conn.execute(DDL_VW_SALDO_NETO_HOGAR_V5 if nombre == "vw_saldo_neto_hogar" else sql)
+            huerfana = conn.execute("PRAGMA foreign_key_check;").fetchone()
+            if huerfana is not None:
+                raise RuntimeError(
+                    f"Migración v5: fila huérfana en {huerfana[0]} (rowid {huerfana[1]}) hacia {huerfana[2]}. "
+                    "No se aplicó nada."
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON;")
+    if sin_moneda:
+        logger.warning(
+            "Migración v5: %d gasto(s) compartido(s) con un origen que no está en esta base: moneda %s por defecto.",
+            sin_moneda, MONEDA_SIN_ORIGEN_V5,
+        )
+    if distintos:
+        logger.warning(
+            "Migración v5: %d gasto(s) compartido(s) tenían un monto_pendiente_minor distinto del adeudado menos "
+            "sus pagos (el valor viejo queda en el backup previo; desde v5 el saldo es la suma de las filas).",
+            distintos,
+        )
+
+
 # versión destino → función que lleva la base desde la versión anterior.
 MIGRACIONES_VERSIONADAS: dict[int, Callable[[sqlite3.Connection], None]] = {
     1: _migrar_a_v1,
     2: _migrar_a_v2,
     3: _migrar_a_v3,
+    4: _migrar_a_v4,
+    5: _migrar_a_v5,
 }
 
 
