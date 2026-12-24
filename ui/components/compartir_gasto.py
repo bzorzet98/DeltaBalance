@@ -185,7 +185,8 @@ def build_icon(
                         ft.Text(f"Pagador: {gasto['pagador']}"),
                         ft.Text(f"Coeficiente: {gasto['coeficiente_deuda']}%"),
                         ft.Text(f"Monto adeudado: {monto_texto}"),
-                        ft.Text(f"Estado: {gasto['estado']}"),
+                        # Schema v5: gastos_compartidos ya no tiene `estado` (el pendiente se
+                        # calcula con los pagos; se ve en la pantalla de Gastos compartidos).
                     ],
                     tight=True,
                     spacing=6,

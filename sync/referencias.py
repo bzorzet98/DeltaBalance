@@ -10,9 +10,10 @@ pasa por SyncRepository.
 
 Una fila de TABLAS_COMPARTIDAS viaja a la base de cada miembro del hogar,
 pero algunas de sus FK apuntan a tablas que NO son compartidas: cada
-miembro tiene las suyas, con sus propios UUID. Hoy son dos:
-- gastos_compartidos.categoria_id → categorias (NOT NULL).
-- gasto_compartido_pagos.transaccion_id → transacciones (acepta NULL).
+miembro tiene las suyas, con sus propios UUID. Hoy es una:
+- gastos_compartidos.categoria_id → categorias (acepta NULL desde el v5).
+(Hasta el schema v5 también gasto_compartido_pagos.transaccion_id →
+transacciones; esa tabla se eliminó.)
 El UUID de la categoría de NOELIA no existe en la base de BRUNO: guardar la
 fila tal cual falla con "FOREIGN KEY constraint failed".
 
@@ -84,12 +85,22 @@ pantalla mostraba "ORIGEN #… NO ENCONTRADO" (pedido del usuario).
   concepto vivo de su transacción.
 - Filas que ya estaban en Supabase sin la marca: la completa su autor en la
   reparación (completar(), ver SyncEngine._reparar_referencias()).
+
+--- La MONEDA de un gasto subido por una versión anterior a v5 ---
+
+Hasta el schema v4 gastos_compartidos no tenía moneda: esas filas están en
+Supabase sin ella, y acá moneda_codigo es NOT NULL. Al bajar una así
+(a_local(), paso 6, _completar_moneda()): si el gasto ya está en esta base,
+conserva la moneda que tiene; si no, la de su origen; si el origen es de
+otra base, MONEDA_SIN_ORIGEN_V5 (ARS) — el mismo criterio que la migración
+v5 (docs/DATA_MODEL_DECISIONS.md sección 41). Supabase no se toca: cuando el
+autor pasa a v5 sube su moneda, y esa reemplaza a la supuesta.
 """
 
 import sqlite3
 from typing import Any, Iterable, Optional
 
-from db.schema_migrations import TABLAS_SINCRONIZADAS
+from db.schema_migrations import MONEDA_SIN_ORIGEN_V5, TABLAS_SINCRONIZADAS
 from repositories.sync_repository import CLAVES_NATURALES, SyncRepository
 
 MARCA_REFERENCIAS = "_referencias"
@@ -101,6 +112,7 @@ COLUMNA_ACTIVA = "activa"
 MARCA_CONCEPTO = "_concepto"
 TABLA_GASTOS_COMPARTIDOS = "gastos_compartidos"
 COLUMNA_DESCRIPCION = "descripcion"
+COLUMNA_MONEDA = "moneda_codigo"
 # origen_tipo (CHECK de db/schema.sql) → tabla de esta base donde vive el origen.
 TABLAS_ORIGEN = {"transaccion": "transacciones", "compra_cuotas": "compras_cuotas", "cuota_credito": "cuotas_credito"}
 # El mismo texto que arma ui/screens/gastos_compartidos.py para una cuota.
@@ -251,6 +263,27 @@ class ReferenciasCompartidas:
             datos[COLUMNA_DESCRIPCION] = concepto
 
     # ----------------------------------------------------------
+    # MONEDA (gastos_compartidos subidos antes del schema v5)
+    # ----------------------------------------------------------
+
+    def _moneda_origen(self, repo: SyncRepository, datos: dict) -> Optional[str]:
+        """La moneda del origen del gasto (la de la compra, si es una cuota), o None si el origen no está en esta base."""
+        fila = self._fila_origen(repo, datos)
+        if fila is not None and datos.get("origen_tipo") == "cuota_credito":
+            fila = repo.fila("compras_cuotas", str(fila.get("compra_id")))
+        return fila.get(COLUMNA_MONEDA) if fila is not None else None
+
+    def _completar_moneda(self, repo: SyncRepository, datos: dict) -> None:
+        """Paso 6 de a_local(): la moneda de un gasto que vino sin ella (ver docstring del módulo)."""
+        # moneda_id: un id que sync_engine.py no conoce. No es "sin moneda": no se adivina, da error.
+        if datos.get(COLUMNA_MONEDA) is not None or datos.get("moneda_id") is not None:
+            return
+        local = repo.fila(TABLA_GASTOS_COMPARTIDOS, str(datos.get("id")))
+        datos[COLUMNA_MONEDA] = (
+            local[COLUMNA_MONEDA] if local is not None else self._moneda_origen(repo, datos) or MONEDA_SIN_ORIGEN_V5
+        )
+
+    # ----------------------------------------------------------
     # BAJAR
     # ----------------------------------------------------------
 
@@ -265,7 +298,8 @@ class ReferenciasCompartidas:
         local. Con `conn` (la transacción de escritura_sync()) puede crear
         la fila referenciada. Paso 5, en gastos_compartidos: la descripción
         con el concepto del origen si acá no está (_completar_descripcion()).
-        Sin FK privadas (y sin paso 5) devuelve `datos` tal cual.
+        Paso 6, ídem: la moneda si no la trae (_completar_moneda()).
+        Sin FK privadas (y sin pasos 5 y 6) devuelve `datos` tal cual.
         """
         fks = self.privadas(repo, tabla)
         if not fks and tabla != TABLA_GASTOS_COMPARTIDOS:
@@ -287,6 +321,7 @@ class ReferenciasCompartidas:
                 sin_traducir.append(columna)
         if tabla == TABLA_GASTOS_COMPARTIDOS:
             self._completar_descripcion(repo, traducidos)
+            self._completar_moneda(repo, traducidos)
         return traducidos, sin_traducir
 
     @staticmethod

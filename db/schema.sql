@@ -1,6 +1,6 @@
 -- =============================================================
 -- DeltaBalance — db/schema.sql
--- SQLite 3 — foto del schema v4 (PRAGMA user_version = 4)
+-- SQLite 3 — foto del schema v5 (PRAGMA user_version = 5)
 -- =============================================================
 -- Este archivo es el schema REAL completo de la última versión:
 -- - v1: exactamente lo que dejaba en una base la cadena anterior (schema +
@@ -12,7 +12,10 @@
 --   es `moneda_codigo TEXT` (antes `moneda_id INTEGER` → monedas.id),
 --   en la misma posición (sección 39);
 -- - v4: sin autotransferencias — las dos patas de una transferencia son
---   transacciones independientes, sin tabla de vínculo (sección 40).
+--   transacciones independientes, sin tabla de vínculo (sección 40);
+-- - v5: gastos_compartidos funciona como deudas — libro de movimientos con
+--   su propia moneda_codigo, sin estado ni monto_pendiente_minor y sin
+--   gasto_compartido_pagos: un pago es una fila manual más (sección 41).
 --
 -- Solo se aplica a una base NUEVA (sin tablas): DatabaseManager.inicializar()
 -- lo corre, siembra los brokers, crea la sync (preparar_sync()), carga
@@ -679,6 +682,12 @@ CREATE TABLE IF NOT EXISTS hogar_miembros (
 -- =============================================================
 -- GASTOS COMPARTIDOS
 -- =============================================================
+-- Libro de movimientos, igual que deudas (schema v5,
+-- docs/DATA_MODEL_DECISIONS.md sección 41): un gasto con su origen, o una
+-- fila cargada a mano (un pago, un ajuste — origen_tipo 'manual', sin
+-- origen ni categoría) con el signo que le da el usuario. Ninguna fila
+-- apunta a otra. Cada fila tiene su moneda. El saldo es
+-- SUM(monto_adeudado_minor) (vw_saldo_neto_hogar por hogar).
 CREATE TABLE IF NOT EXISTS gastos_compartidos (
     id                              TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || substr('89ab', 1 + (random() & 3), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))),
 
@@ -692,17 +701,22 @@ CREATE TABLE IF NOT EXISTS gastos_compartidos (
     -- compras_cuotas.id o cuotas_credito.id según el valor de origen_tipo —
     -- no se declara FOREIGN KEY porque una sola columna no puede referenciar
     -- tablas distintas según el caso. La integridad referencial la garantiza
-    -- la capa de servicio (SavingsService/DebtsService-equivalente futuro),
-    -- no el schema.
-    origen_tipo                     TEXT NOT NULL
+    -- la capa de servicio, no el schema. 'manual': sin origen (origen_id y
+    -- categoria_id NULL), como una fila de deudas.
+    origen_tipo                     TEXT NOT NULL DEFAULT 'manual'
                                     CHECK(origen_tipo IN (
                                         'transaccion',
                                         'compra_cuotas',
-                                        'cuota_credito'
+                                        'cuota_credito',
+                                        'manual'
                                     )),
-    origen_id                       TEXT NOT NULL,
+    origen_id                       TEXT,
 
-    categoria_id                    TEXT NOT NULL REFERENCES categorias(id),
+    categoria_id                    TEXT REFERENCES categorias(id),
+
+    -- La de su origen al compartirlo, o la que elige el usuario en una fila
+    -- manual (schema v5; antes se deducía del origen en cada lectura).
+    moneda_codigo                   TEXT NOT NULL REFERENCES monedas(codigo),
 
     -- Monto base ya con el reintegro descontado (si aplica).
     monto_base_minor                INTEGER NOT NULL,
@@ -722,52 +736,10 @@ CREATE TABLE IF NOT EXISTS gastos_compartidos (
 
     descripcion                     TEXT,
 
-    estado                          TEXT NOT NULL DEFAULT 'pendiente'
-                                    CHECK(estado IN (
-                                        'pendiente',
-                                        'saldado'
-                                    )),
-
-    -- Queda NULL hasta que exista sync/ con Supabase.
     sincronizado_en                 TEXT,
 
     creada_en                       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_en                      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-
-    -- Lo que todavía falta pagar (sección 20): arranca igual a
-    -- monto_adeudado_minor y lo reducen los gasto_compartido_pagos.
-    monto_pendiente_minor           INTEGER NOT NULL DEFAULT 0
-);
-
--- =============================================================
--- GASTO COMPARTIDO PAGOS
--- =============================================================
--- Nació como espejo de la vieja tabla deuda_pagos (eliminada en la
--- reestructuración de deudas, docs/DATA_MODEL_DECISIONS.md sección 22),
--- pero para pago parcial de gastos_compartidos (Tarea 9, Parte A — docs/PROXIMOS_PASOS.md):
--- cada pago reduce gastos_compartidos.monto_pendiente_minor.
-CREATE TABLE IF NOT EXISTS gasto_compartido_pagos (
-    id                               TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || substr('89ab', 1 + (random() & 3), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))),
-
-    gasto_compartido_id              TEXT NOT NULL REFERENCES gastos_compartidos(id),
-    transaccion_id                   TEXT REFERENCES transacciones(id),
-
-    monto_aplicado_minor             INTEGER NOT NULL,
-
-    tipo_pago                        TEXT NOT NULL
-                                     CHECK(tipo_pago IN (
-                                         'transaccion',
-                                         'compensacion',
-                                         'ajuste'
-                                     )),
-
-    notas                            TEXT,
-
-    fecha                            TEXT NOT NULL
-                                     CHECK(fecha GLOB '????-??-??'),
-
-    creada_en                        TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    sincronizado_en                  TEXT DEFAULT NULL
+    updated_en                      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- =============================================================
@@ -972,12 +944,6 @@ ON gastos_compartidos(hogar_id);
 CREATE INDEX IF NOT EXISTS idx_gastos_compartidos_origen
 ON gastos_compartidos(origen_tipo, origen_id);
 
-CREATE INDEX IF NOT EXISTS idx_gastos_compartidos_estado
-ON gastos_compartidos(estado);
-
-CREATE INDEX IF NOT EXISTS idx_gasto_compartido_pagos_gasto
-ON gasto_compartido_pagos(gasto_compartido_id);
-
 CREATE INDEX IF NOT EXISTS idx_hogar_miembros_hogar
 ON hogar_miembros(hogar_id);
 
@@ -1107,33 +1073,17 @@ JOIN compras_cuotas cc
     ON cc.id = qc.compra_id
 WHERE qc.estado != 'pagado';
 
--- Saldo neto por hogar: un único número (ver DATA_MODEL_DECISIONS.md #2 y
--- #20). Positivo = al pagador le deben plata en conjunto (SUM de
--- monto_pendiente_minor de sus gastos_compartidos pendientes); negativo =
--- el pagador termina debiendo en conjunto. Solo considera
--- gastos_compartidos.estado = 'pendiente'.
---
--- Suma monto_pendiente_minor, NO monto_adeudado_minor (cambiado en Tarea 9
--- Parte A, corrección posterior): un pago parcial vía
--- SharedExpensesService.aplicar_pago() reduce monto_pendiente_minor pero
--- deja monto_adeudado_minor sin tocar (es el monto ORIGINAL de la deuda,
--- inmutable — ver docstring de gastos_compartidos_repository.py) — sumar
--- monto_adeudado_minor acá ignoraba los pagos parciales ya aplicados hasta
--- que el gasto llegaba a 'saldado'. Sin pagos parciales,
--- monto_pendiente_minor arranca igual a monto_adeudado_minor (ver
--- GastosCompartidosRepository.crear()), así que este cambio no altera el
--- resultado en ningún escenario que no use aplicar_pago() todavía.
---
--- Una base que tenía la definición vieja (SUM(monto_adeudado_minor)) la
--- recibió corregida en la migración baseline (db/schema_v0.sql hace DROP +
--- CREATE). Si una vista cambia de definición en el futuro, va en una
+-- Saldo neto por hogar: un único número (ver DATA_MODEL_DECISIONS.md #2,
+-- #20 y #41). SUM(monto_adeudado_minor) de TODAS las filas del hogar: los
+-- pagos son filas de signo opuesto a su gasto, así que ya están
+-- descontados (schema v5; antes sumaba monto_pendiente_minor de los gastos
+-- 'pendiente'). Si una vista cambia de definición en el futuro, va en una
 -- migración numerada: este archivo solo corre en bases nuevas.
 CREATE VIEW IF NOT EXISTS vw_saldo_neto_hogar AS
 SELECT
     gc.hogar_id,
-    SUM(gc.monto_pendiente_minor) AS saldo_neto_minor
+    SUM(gc.monto_adeudado_minor) AS saldo_neto_minor
 FROM gastos_compartidos gc
-WHERE gc.estado = 'pendiente'
 GROUP BY gc.hogar_id;
 
 -- =============================================================
@@ -1141,4 +1091,4 @@ GROUP BY gc.hogar_id;
 -- =============================================================
 -- La misma que VERSION_SCHEMA (db/schema_migrations.py): subirlas juntas.
 -- verify/schema/verify_user_version.py chequea que coincidan.
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;

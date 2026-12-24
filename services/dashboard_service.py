@@ -63,7 +63,7 @@ from services.categorias_service import CategoriasService
 from services.deudas_service import DebtsService
 from services.compras_cuotas_service import FeesService
 from services.ingresos_service import CLAVE_TOTAL, IngresosService
-from services.presupuestos_service import MONEDA_SIN_ORIGEN_CODIGO, PresupuestosService
+from services.presupuestos_service import PresupuestosService
 from services.gastos_compartidos_service import SharedExpensesService
 from services.transacciones_service import TransactionService
 from utils.categorias import clave_categoria
@@ -519,8 +519,8 @@ class DashboardService:
           en el mes); falta pagar, total − pagos (nunca negativo).
         - deudas, ACUMULADO hasta el último día del mes (sin filtro de mes):
           informales: DebtsService.summary_by_person() de cada tab;
-          compartidos: el pendiente (monto_pendiente_minor, ya descuenta los
-          pagos parciales) de los gastos 'pendiente' — los que pagaste vos
+          compartidos: SUM(monto_adeudado_minor) de todas las filas
+          (gastos y pagos, schema v5), como en deudas — los que pagaste vos
           te los deben (la persona: los otros miembros del hogar), los que
           pagó otro se los debés (la persona: quien pagó). Un saldo negativo
           pasa al otro lado (ej. alguien que te pagó de más: se lo debés).
@@ -641,11 +641,11 @@ class DashboardService:
         if yo:
             pendientes: dict[tuple[str, bool, str], int] = defaultdict(int)
             for g in compartidos:
-                if g["estado"] != "pendiente" or g["moneda_codigo"] != moneda_codigo:
+                if g["moneda_codigo"] != moneda_codigo:
                     continue
                 pagaste_vos = normalizar_persona(g["pagador"]) == yo
                 pendientes[(g["hogar_id"], pagaste_vos, "" if pagaste_vos else normalizar_persona(g["pagador"]))] += (
-                    g["monto_pendiente_minor"] or 0
+                    g["monto_adeudado_minor"]
                 )
             for (hogar_id, pagaste_vos, pagador), monto in pendientes.items():
                 persona = self._otros_miembros(hogar_id, yo) if pagaste_vos else pagador
@@ -1005,32 +1005,21 @@ class DashboardService:
 
     def _gastos_compartidos_hasta(self, fin: str) -> list[dict]:
         """
-        Los gastos compartidos con fecha anterior a `fin` (el día 1 del mes
-        siguiente), con su categoría y su moneda: la de su origen, o
-        MONEDA_SIN_ORIGEN_CODIGO si el origen no está en esta base (una
-        transacción del otro miembro, que no se sincroniza) — el mismo
-        criterio que PresupuestosService.get_real_variable_compartidos(),
-        que es una suma y no sirve para agrupar por categoría ni por quién
-        pagó. (SnapshotsService, en cambio, saltea esos gastos: acá se
-        perderían justo los que pagó el otro.) Agregación de reporte: vive
-        acá, como get_gasto_por_categoria().
+        Todas las filas de gastos_compartidos (gastos y pagos manuales,
+        schema v5) con fecha anterior a `fin` (el día 1 del mes siguiente),
+        con su moneda (la columna moneda_codigo) y su categoría (NULL en
+        una fila manual). Agregación de reporte: vive acá, como
+        get_gasto_por_categoria().
         """
-        sin_origen = self._db.obtener_moneda_por_codigo(MONEDA_SIN_ORIGEN_CODIGO)
         filas = self._db.fetchall(
             """
-            SELECT g.hogar_id, g.pagador, g.fecha, g.estado,
-                   g.monto_adeudado_minor, g.monto_pendiente_minor,
-                   cat.subcategoria AS categoria,
-                   COALESCE(t.moneda_codigo, cc.moneda_codigo, ccq.moneda_codigo, ?) AS moneda_codigo
+            SELECT g.hogar_id, g.pagador, g.fecha, g.monto_adeudado_minor, g.moneda_codigo,
+                   cat.subcategoria AS categoria
             FROM gastos_compartidos g
-            JOIN categorias cat          ON cat.id = g.categoria_id
-            LEFT JOIN transacciones t    ON g.origen_tipo = 'transaccion'   AND t.id = g.origen_id
-            LEFT JOIN compras_cuotas cc  ON g.origen_tipo = 'compra_cuotas' AND cc.id = g.origen_id
-            LEFT JOIN cuotas_credito q   ON g.origen_tipo = 'cuota_credito' AND q.id = g.origen_id
-            LEFT JOIN compras_cuotas ccq ON ccq.id = q.compra_id
+            LEFT JOIN categorias cat ON cat.id = g.categoria_id
             WHERE g.fecha < ?;
             """,
-            (sin_origen["codigo"] if sin_origen is not None else None, fin),
+            (fin,),
         )
         return [dict(fila) for fila in filas]
 

@@ -3,10 +3,15 @@ DeltaBalance — services/gastos_compartidos_service.py
 
 Purpose:
     Domain service for households (hogares), their members (hogar_miembros)
-    and shared expenses (gastos_compartidos), including their partial-payment
-    history (gasto_compartido_pagos, Tarea 9 Parte A). Data access lives
-    entirely in HogaresRepository, HogarMiembrosRepository,
-    GastosCompartidosRepository y GastoCompartidoPagosRepository.
+    and shared expenses (gastos_compartidos). Since schema v5
+    (docs/DATA_MODEL_DECISIONS.md sección 41) gastos_compartidos works like
+    `deudas`: a ledger of rows with their own sign and currency. A payment
+    (or any adjustment) is just one more row the user loads by hand —
+    add_manual_entry(), origen_tipo = ORIGEN_MANUAL —, not linked to any
+    other row; the balance is SUM(monto_adeudado_minor). No rule blocks
+    editing or deleting a row: the user is responsible for the signs. Data
+    access lives entirely in HogaresRepository, HogarMiembrosRepository y
+    GastosCompartidosRepository (plus read-only origin lookups).
 
     Fase 2, bloque HOGARES / GASTOS COMPARTIDOS, paso 2: este service se
     crea DESDE CERO. No existe ningún SharedExpensesService previo — el
@@ -47,7 +52,7 @@ import secrets
 import sqlite3
 import string
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
 
 from db.database import DatabaseManager
@@ -55,8 +60,8 @@ from utils.money import amount_display
 from repositories._sentinels import NO_CAMBIAR
 from repositories.hogares_repository import HogaresRepository
 from repositories.hogar_miembros_repository import HogarMiembrosRepository
-from repositories.gastos_compartidos_repository import GastosCompartidosRepository
-from repositories.gasto_compartido_pagos_repository import GastoCompartidoPagosRepository
+from repositories.gastos_compartidos_repository import ORIGEN_MANUAL, GastosCompartidosRepository
+from repositories.transacciones_repository import TransaccionesRepository
 from repositories.categorias_repository import CategoriasRepository
 from repositories.compras_cuotas_repository import ComprasCuotasRepository
 from repositories.cuotas_credito_repository import CuotasCreditoRepository
@@ -103,19 +108,6 @@ class CompraNotFoundError(SharedExpensesError):
     """Raised when a referenced compras_cuotas (installment purchase) does not exist."""
 
 
-class GastoCompartidoYaSaldadoError(SharedExpensesError):
-    """
-    Raised by aplicar_pago() when the target gasto_compartido is already
-    'saldado'. Excepción propia en vez de reusar GastoCompartidoDuplicadoError
-    (Tarea 9, Parte A — decisión de diseño): esa excepción existente es
-    específica de "ya existe un gasto compartido para ese origen_tipo/
-    origen_id" (bloqueo de duplicados en add_shared_expense()/
-    add_shared_purchase()), un caso semánticamente distinto de "este gasto
-    puntual ya no acepta más pagos" — mezclar ambos bajo el mismo nombre
-    hubiera sido confuso para quien lea el traceback.
-    """
-
-
 # =============================================================
 # RESULT TYPE
 # =============================================================
@@ -154,7 +146,6 @@ class SharedExpensesService:
         self._hogares_repo = HogaresRepository(db)
         self._miembros_repo = HogarMiembrosRepository(db)
         self._gastos_repo = GastosCompartidosRepository(db)
-        self._pagos_repo = GastoCompartidoPagosRepository(db)
         self._categorias_repo = CategoriasRepository(db)
         # Solo LECTURA: add_shared_purchase() necesita leer compras_cuotas/
         # cuotas_credito para armar el/los gasto(s) compartido(s), pero
@@ -162,10 +153,29 @@ class SharedExpensesService:
         # por CLAUDE.md §2 (services/ puede importar de repositories/).
         self._compras_repo = ComprasCuotasRepository(db)
         self._cuotas_repo = CuotasCreditoRepository(db)
+        # Solo LECTURA: la moneda del origen de un gasto (add_shared_expense()).
+        self._transacciones_repo = TransaccionesRepository(db)
 
     # ----------------------------------------------------------
     # INTERNAL HELPERS
     # ----------------------------------------------------------
+
+    def _moneda_de_origen(self, origen_tipo: str, origen_id: str) -> Optional[str]:
+        """moneda_codigo de la transacción / compra / cuota de origen, o None si no está en esta base."""
+        fila = None
+        if origen_tipo == "transaccion":
+            fila = self._transacciones_repo.obtener_por_id(origen_id, incluir_eliminadas=True)
+        elif origen_tipo == "compra_cuotas":
+            fila = self._compras_repo.obtener_por_id(origen_id)
+        elif origen_tipo == "cuota_credito":
+            cuota = self._cuotas_repo.obtener_por_id(origen_id)
+            fila = self._compras_repo.obtener_por_id(cuota["compra_id"]) if cuota is not None else None
+        return fila["moneda_codigo"] if fila is not None else None
+
+    def _validar_moneda(self, moneda_codigo: Optional[str]) -> str:
+        if not moneda_codigo or self._db.obtener_moneda_por_codigo(moneda_codigo) is None:
+            raise SharedExpensesError(f"Currency code={moneda_codigo} not found.")
+        return moneda_codigo
 
     def _get_hogar(self, hogar_id: str) -> sqlite3.Row:
         row = self._hogares_repo.obtener_por_id(hogar_id)
@@ -372,8 +382,14 @@ class SharedExpensesService:
         coeficiente_deuda: float,
         fecha: str,
         descripcion: Optional[str] = None,
+        moneda_codigo: Optional[str] = None,
     ) -> SharedExpensesResult:
         """
+        moneda_codigo: la del origen (la transacción, la compra o la compra
+        de la cuota) si no se pasa — gastos_compartidos guarda su propia
+        moneda desde el schema v5. Un pago o ajuste sin origen va por
+        add_manual_entry().
+
         coeficiente_deuda es SIEMPRE explícito acá — precargar el default
         sugerido es responsabilidad de la UI llamando primero a
         get_suggested_coefficient() y mostrándolo editable; este método
@@ -400,8 +416,14 @@ class SharedExpensesService:
                        de (0, 100].
             GastoCompartidoDuplicadoError si ya existe un gasto compartido
                                           para ese origen_tipo+origen_id.
+            SharedExpensesError si origen_tipo es ORIGEN_MANUAL o no se
+                                puede saber la moneda.
         """
         self._get_hogar(hogar_id)  # validate existence
+
+        if origen_tipo == ORIGEN_MANUAL:
+            raise SharedExpensesError("A row without origin is registered with add_manual_entry().")
+        moneda_codigo = self._validar_moneda(moneda_codigo or self._moneda_de_origen(origen_tipo, origen_id))
 
         miembro = self._miembros_repo.obtener_miembro(hogar_id, pagador)
         if miembro is None:
@@ -428,7 +450,7 @@ class SharedExpensesService:
 
         gasto_id = self._gastos_repo.crear(
             hogar_id=hogar_id, pagador=pagador, origen_tipo=origen_tipo, origen_id=origen_id,
-            categoria_id=categoria_id, monto_base_minor=monto_base_minor,
+            categoria_id=categoria_id, moneda_codigo=moneda_codigo, monto_base_minor=monto_base_minor,
             coeficiente_deuda=coeficiente_deuda, monto_adeudado_minor=monto_adeudado_minor,
             fecha=fecha, descripcion=descripcion,
         )
@@ -553,7 +575,7 @@ class SharedExpensesService:
                 monto_adeudado_minor = round(monto_base_minor * coeficiente_deuda / 100)
                 gasto_id = self._gastos_repo.crear(
                     hogar_id=hogar_id, pagador=pagador, origen_tipo="compra_cuotas",
-                    origen_id=compra_id, categoria_id=compra["categoria_id"],
+                    origen_id=compra_id, categoria_id=compra["categoria_id"], moneda_codigo=compra["moneda_codigo"],
                     monto_base_minor=monto_base_minor, coeficiente_deuda=coeficiente_deuda,
                     monto_adeudado_minor=monto_adeudado_minor, fecha=compra["fecha_compra"],
                     conn=conn,
@@ -582,7 +604,7 @@ class SharedExpensesService:
                     fecha_cuota = f"{cuota['anio_proyectado']:04d}-{cuota['mes_proyectado']:02d}-01"
                     gasto_id = self._gastos_repo.crear(
                         hogar_id=hogar_id, pagador=pagador, origen_tipo="cuota_credito",
-                        origen_id=cuota["id"], categoria_id=compra["categoria_id"],
+                        origen_id=cuota["id"], categoria_id=compra["categoria_id"], moneda_codigo=compra["moneda_codigo"],
                         monto_base_minor=monto_base_minor, coeficiente_deuda=coeficiente_deuda,
                         monto_adeudado_minor=monto_adeudado_minor, fecha=fecha_cuota,
                         conn=conn,
@@ -608,16 +630,26 @@ class SharedExpensesService:
         return SharedExpensesResult(success=True, entity_id=compra_id, data=resultado_data, message=mensaje)
 
     # ----------------------------------------------------------
-    # LIST / SETTLE
+    # LIST / ALTA MANUAL
     # ----------------------------------------------------------
 
     def list_shared_expenses(
         self,
         hogar_id: str,
-        estado: Optional[str] = None,
         pagador: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
     ) -> list[sqlite3.Row]:
-        return self._gastos_repo.listar_enriquecida(hogar_id, estado=estado, pagador=pagador)
+        """
+        Todas las filas del hogar — gastos con origen y filas manuales —, sin
+        límite de cantidad, la más nueva primero, cada una con su signo y su
+        moneda (moneda_codigo, currency_symbol, decimales). date_from /
+        date_to ('YYYY-MM-DD', inclusivas) acotan el período, igual que en
+        TransactionService.list_transactions().
+        """
+        return self._gastos_repo.listar_enriquecida(
+            hogar_id, pagador=pagador, fecha_desde=date_from, fecha_hasta=date_to,
+        )
 
     def get_shared_expense_by_origin(self, origen_tipo: str, origen_id: str) -> Optional[sqlite3.Row]:
         """
@@ -633,208 +665,57 @@ class SharedExpensesService:
         filas = self._gastos_repo.listar_por_origen(origen_tipo, origen_id)
         return filas[0] if filas else None
 
-    def aplicar_pago(
+    def add_manual_entry(
         self,
-        gasto_id: str,
         hogar_id: str,
-        monto_aplicado_minor: int,
+        pagador: str,
+        monto_minor: int,
+        moneda_codigo: str,
         fecha: str,
-        tipo_pago: str = "transaccion",
-        transaccion_id: Optional[str] = None,
-        notas: Optional[str] = None,
+        descripcion: Optional[str] = None,
     ) -> SharedExpensesResult:
         """
-        Registra un pago (parcial o total) contra un gasto compartido —
-        espejo de DebtsService.register_payment() para gastos_compartidos
-        (Tarea 9, Parte A — docs/PROXIMOS_PASOS.md).
-
-        `fecha` es un parámetro EXPLÍCITO y obligatorio (no está en la firma
-        original pedida en PROXIMOS_PASOS.md, pero gasto_compartido_pagos.fecha
-        es NOT NULL en el schema — agregarlo acá es la única forma de no
-        asumir fecha=hoy en cada llamada, siguiendo CLAUDE.md §6: todo alta
-        debe poder hacerse con fecha pasada, para no bloquear una futura
-        carga en lote desde migration/). settle_expense() (abajo) sigue sin
-        pedirle fecha a SU caller — para ESA acción puntual, "hoy" es una
-        excepción documentada y deliberada, no la regla general.
-
-        monto_pendiente_minor puede ser NEGATIVO (hereda el signo de
-        monto_adeudado_minor, ver docstring del módulo/repositorio) — el
-        pago siempre reduce la MAGNITUD de la deuda hacia 0, nunca la cruza
-        de signo. monto_aplicado_minor que recibe este método es siempre
-        POSITIVO (cuánto se está aplicando), independientemente del signo
-        del pendiente.
-
-        Decisión de sobrepago (monto_aplicado_minor > |pendiente|): se
-        CLAMPEA al pendiente exacto en vez de fallar o dejar un pendiente
-        con signo invertido — el resultado.data trae `ajustado=True` y
-        `monto_aplicado_minor` (el importe REAL persistido, no el
-        solicitado) para que el caller pueda avisar en la UI que se ajustó.
-        Elegido sobre lanzar una excepción tipo PaymentExceedsBalanceError
-        (lo que hace DebtsService.register_payment()) porque el caso de uso
-        real que motivó esta tarea es "pago general" (Parte C, sesión
-        futura): un ingreso que se reparte automáticamente contra varios
-        gastos pendientes del más viejo al más nuevo hasta agotar el monto
-        — ahí un sobrepago en el ÚLTIMO gasto de la lista es el caso normal
-        (sobra plata del ingreso tras saldar exactamente ese), no un error
-        del usuario que deba abortar la operación.
-
-        Orden de validaciones (deliberado, corregido tras un bug real
-        encontrado por verify): primero identidad/estado del gasto
-        (¿existe?, ¿pertenece a hogar_id?, ¿ya está 'saldado'?), RECIÉN
-        DESPUÉS la forma de los parámetros sueltos (tipo_pago, monto_aplicado_minor
-        > 0). Antes era al revés — y eso rompía settle_expense(): al saldar
-        un gasto ya 'saldado', el monto que se le pasa acá es el pendiente
-        ACTUAL (0, porque ya está saldado), así que con la validación de
-        "monto > 0" corriendo primero salía ValueError en vez de
-        GastoCompartidoYaSaldadoError — la excepción técnicamente correcta
-        quedaba tapada por un efecto colateral del cálculo del caller, no
-        por un dato realmente inválido. Reordenar acá es una defensa
-        adicional (settle_expense() además valida el estado ANTES de
-        calcular el monto a pasar, ver su docstring) para que cualquier
-        otro caller futuro que cometa el mismo error de cálculo — pasar un
-        monto derivado de un gasto que podría estar ya saldado, sin
-        chequear antes — reciba igual la excepción correcta.
+        Fila cargada a mano, sin origen — un pago, un ajuste, lo que el
+        usuario necesite —, igual que una fila de `deudas` (schema v5,
+        docs/DATA_MODEL_DECISIONS.md sección 41): origen_tipo =
+        ORIGEN_MANUAL, origen_id y categoria_id NULL, coeficiente 100,
+        monto_base_minor = monto_adeudado_minor = monto_minor TAL CUAL, con
+        el signo que le da el usuario (con la convención de signo según el
+        pagador: un pago que achica lo que te deben va negativo con vos de
+        pagador). No apunta a ningún gasto.
 
         Raises:
-            GastoCompartidoNotFoundError si gasto_id no existe o no
-                                         pertenece a hogar_id.
-            GastoCompartidoYaSaldadoError si el gasto ya está 'saldado'.
-            ValueError si monto_aplicado_minor <= 0 o tipo_pago inválido.
+            HogarNotFoundError si hogar_id no existe.
+            MiembroNotFoundError si pagador no es miembro de hogar_id.
+            SharedExpensesError si moneda_codigo no existe.
+            ValueError si monto_minor == 0 o fecha no es 'YYYY-MM-DD'.
         """
-        gasto = self._gastos_repo.obtener_por_id(gasto_id)
-        if gasto is None or gasto["hogar_id"] != hogar_id:
-            raise GastoCompartidoNotFoundError(
-                f"Gasto compartido id={gasto_id} not found on hogar id={hogar_id}."
-            )
-        if gasto["estado"] == "saldado":
-            raise GastoCompartidoYaSaldadoError(
-                f"Gasto compartido id={gasto_id} is already 'saldado' and cannot receive more payments."
-            )
+        self._get_hogar(hogar_id)  # validate existence
+        if self._miembros_repo.obtener_miembro(hogar_id, pagador) is None:
+            raise MiembroNotFoundError(f"'{pagador}' is not a member of hogar id={hogar_id}.")
+        self._validar_moneda(moneda_codigo)
+        if not monto_minor:
+            raise ValueError("monto_minor cannot be zero.")
+        try:
+            datetime.strptime(fecha, "%Y-%m-%d")
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid date format: '{fecha}'. Expected 'YYYY-MM-DD'.")
 
-        valid_tipos = {"transaccion", "compensacion", "ajuste"}
-        if tipo_pago not in valid_tipos:
-            raise ValueError(
-                f"Invalid tipo_pago '{tipo_pago}'. Must be one of: {', '.join(sorted(valid_tipos))}."
-            )
-        if monto_aplicado_minor <= 0:
-            raise ValueError(f"monto_aplicado_minor must be positive. Received: {monto_aplicado_minor}.")
-
-        pendiente = gasto["monto_pendiente_minor"]
-        if pendiente >= 0:
-            aplicado_real = min(monto_aplicado_minor, pendiente)
-            nuevo_pendiente = pendiente - aplicado_real
-        else:
-            aplicado_real = min(monto_aplicado_minor, -pendiente)
-            nuevo_pendiente = pendiente + aplicado_real
-
-        ajustado = aplicado_real < monto_aplicado_minor
-        nuevo_estado = "saldado" if nuevo_pendiente == 0 else "pendiente"
-
-        with self._db.transaction() as conn:
-            pago_id = self._pagos_repo.crear(
-                gasto_compartido_id=gasto_id,
-                monto_aplicado_minor=aplicado_real,
-                tipo_pago=tipo_pago,
-                fecha=fecha,
-                transaccion_id=transaccion_id,
-                notas=notas,
-                conn=conn,
-            )
-            self._gastos_repo.actualizar_monto_pendiente(
-                gasto_id, nuevo_pendiente, nuevo_estado, conn=conn,
-            )
-
-        saldado = nuevo_estado == "saldado"
-        mensaje = f"Pago de {amount_display(aplicado_real)} aplicado al gasto compartido id={gasto_id}. "
-        if ajustado:
-            mensaje += (
-                f"Se ajustó el monto solicitado ({amount_display(monto_aplicado_minor)}) "
-                f"al pendiente exacto. "
-            )
-        mensaje += "Gasto saldado." if saldado else f"Pendiente: {amount_display(nuevo_pendiente)}."
-
+        fila_id = self._gastos_repo.crear(
+            hogar_id=hogar_id, pagador=pagador, origen_tipo=ORIGEN_MANUAL, origen_id=None,
+            categoria_id=None, moneda_codigo=moneda_codigo, monto_base_minor=monto_minor, coeficiente_deuda=100,
+            monto_adeudado_minor=monto_minor, fecha=fecha, descripcion=descripcion,
+        )
         return SharedExpensesResult(
             success=True,
-            entity_id=gasto_id,
+            entity_id=fila_id,
             data={
-                "gasto_id": gasto_id,
-                "pago_id": pago_id,
-                "monto_solicitado_minor": monto_aplicado_minor,
-                "monto_aplicado_minor": aplicado_real,
-                "pendiente_minor": nuevo_pendiente,
-                "saldado": saldado,
-                "ajustado": ajustado,
-                "tipo_pago": tipo_pago,
-                "transaccion_id": transaccion_id,
+                "hogar_id": hogar_id,
+                "pagador": pagador,
+                "monto_adeudado_minor": monto_minor,
+                "moneda_codigo": moneda_codigo,
             },
-            message=mensaje,
-        )
-
-    def settle_expense(self, gasto_id: str, hogar_id: str) -> SharedExpensesResult:
-        """
-        Requiere ambos ids para validar pertenencia — mismo criterio que
-        FeesService.remove_extra_charge(): un gasto_id que existe pero
-        pertenece a otro hogar_id se rechaza, en vez de saldar el gasto
-        equivocado en silencio.
-
-        Atajo de aplicar_pago() (Tarea 9, Parte A): saldar de un solo golpe
-        es "aplicar un pago por el pendiente completo, tipo_pago='ajuste'".
-        La lógica de "marcar saldado cuando el pendiente llega a 0" vive
-        ÚNICA Y EXCLUSIVAMENTE en aplicar_pago() desde ahora — este método
-        ya no llama a GastosCompartidosRepository.marcar_saldado()
-        directamente, para no duplicarla en dos lugares.
-
-        fecha: a diferencia de aplicar_pago(), este método NO le pide fecha
-        a su caller (mismo comportamiento observable que antes de esta
-        tarea — no se le agregó un parámetro nuevo). Usa la fecha de HOY
-        como excepción deliberada: "saldar" es siempre una acción manual en
-        el momento, nunca una carga histórica en lote (a diferencia de
-        aplicar_pago(), que sí puede necesitar una fecha pasada real desde
-        migration/ o desde el "pago general" de la Parte C) — ver docstring
-        de aplicar_pago() para el contraste completo.
-
-        Valida el estado del gasto ACÁ, explícitamente, ANTES de calcular
-        el monto que se le pasa a aplicar_pago() — bug real encontrado por
-        verify (corregido en esta revisión): si se dejaba que
-        aplicar_pago() detectara "ya saldado" solo indirectamente (a través
-        de que monto_pendiente_minor de un gasto ya saldado es 0, y
-        aplicar_pago() valida "monto > 0" en algún punto de su cuerpo),
-        cualquier reordenamiento futuro de las validaciones internas de
-        aplicar_pago() podía volver a tapar la excepción correcta con un
-        ValueError de "monto debe ser positivo" — un efecto colateral del
-        cálculo, no un dato realmente inválido. Chequear el estado acá
-        antes de calcular nada es la fuente de verdad, independiente de
-        cómo esté ordenado el cuerpo de aplicar_pago().
-
-        Raises:
-            GastoCompartidoNotFoundError si gasto_id no existe o no
-                                         pertenece a hogar_id.
-            GastoCompartidoYaSaldadoError si el gasto ya está 'saldado'.
-        """
-        gasto = self._gastos_repo.obtener_por_id(gasto_id)
-        if gasto is None or gasto["hogar_id"] != hogar_id:
-            raise GastoCompartidoNotFoundError(
-                f"Gasto compartido id={gasto_id} not found on hogar id={hogar_id}."
-            )
-        if gasto["estado"] == "saldado":
-            raise GastoCompartidoYaSaldadoError(
-                f"Gasto compartido id={gasto_id} is already 'saldado' and cannot receive more payments."
-            )
-
-        pendiente_abs = abs(gasto["monto_pendiente_minor"])
-        resultado = self.aplicar_pago(
-            gasto_id=gasto_id,
-            hogar_id=hogar_id,
-            monto_aplicado_minor=pendiente_abs,
-            fecha=date.today().strftime("%Y-%m-%d"),
-            tipo_pago="ajuste",
-        )
-
-        return SharedExpensesResult(
-            success=True,
-            entity_id=gasto_id,
-            data={"gasto_id": gasto_id, "hogar_id": hogar_id, **resultado.data},
-            message=f"Gasto compartido id={gasto_id} marcado como saldado.",
+            message=f"Movimiento de {amount_display(monto_minor)} registrado para hogar_id={hogar_id}, pagador='{pagador}'.",
         )
 
     # ----------------------------------------------------------
@@ -849,29 +730,22 @@ class SharedExpensesService:
         monto_base_minor: Optional[int] = NO_CAMBIAR,
         coeficiente_deuda: Optional[float] = NO_CAMBIAR,
         fecha: Optional[str] = NO_CAMBIAR,
+        moneda_codigo: Optional[str] = NO_CAMBIAR,
     ) -> SharedExpensesResult:
         """
-        Update parcial de un gasto compartido (edición inline de
-        ui/screens/deudas_y_compartidos.py). Default NO_CAMBIAR = no tocar
+        Update parcial de una fila (edición inline de
+        ui/screens/gastos_compartidos.py). Default NO_CAMBIAR = no tocar
         ese campo — mismo sentinel que los repositorios (igual que
         IngresosProyectadosService.update()).
 
-        Ventana de corrección temprana (CLAUDE.md §4), por campo:
-        - descripcion / fecha: descriptivos — editables en cualquier
-          estado, incluso 'saldado'. descripcion=None limpia la
+        Cualquier fila se puede editar siempre, como en `deudas` (schema v5:
+        las filas no dependen unas de otras; el usuario es responsable de
+        los signos):
+        - descripcion / fecha / moneda_codigo. descripcion=None limpia la
           descripción.
-        - monto_base_minor / coeficiente_deuda: de ellos sale
-          monto_adeudado_minor (y de ahí el saldo neto del hogar).
-          Editables solo mientras el gasto está 'pendiente' Y no tiene
-          ningún pago en gasto_compartido_pagos — un pago es dependencia
-          con estado propio (mismo criterio que delete_shared_expense()):
-          recalcular el adeudado por debajo de lo ya pagado dejaría el
-          historial de pagos inconsistente. Si se pueden editar, se
-          recalculan monto_adeudado_minor = round(monto_base_minor *
-          coeficiente_deuda / 100) (misma fórmula que add_shared_expense())
-          y monto_pendiente_minor (= el adeudado nuevo completo, porque no
-          hay pagos) en la misma transacción. Pasar el mismo valor que ya
-          tiene no cuenta como cambio (no dispara el bloqueo).
+        - monto_base_minor / coeficiente_deuda: se recalcula
+          monto_adeudado_minor = round(monto_base_minor * coeficiente_deuda
+          / 100) (misma fórmula que add_shared_expense()).
 
         Todas las validaciones corren antes de escribir: si un campo se
         rechaza, no se escribe ninguno de los pasados en la misma llamada.
@@ -891,6 +765,7 @@ class SharedExpensesService:
                                add_shared_expense()).
             coeficiente_deuda: Nuevo porcentaje, 0 < x <= 100.
             fecha:             Nueva fecha 'YYYY-MM-DD'.
+            moneda_codigo:     Nueva moneda.
 
         Returns:
             SharedExpensesResult con success=False si no cambió nada.
@@ -898,8 +773,7 @@ class SharedExpensesService:
         Raises:
             GastoCompartidoNotFoundError si gasto_id no existe o no
                                          pertenece a hogar_id.
-            SharedExpensesError si se cambia monto/coeficiente de un gasto
-                                'saldado' o con pagos registrados.
+            SharedExpensesError si moneda_codigo no existe.
             ValueError si fecha no es 'YYYY-MM-DD', monto_base_minor es
                        0/None o coeficiente_deuda está fuera de (0, 100].
         """
@@ -921,22 +795,13 @@ class SharedExpensesService:
                 raise ValueError(f"Invalid date format: '{fecha}'. Expected 'YYYY-MM-DD'.")
             campos_repo["fecha"] = fecha
 
-        nuevo_adeudado_minor = None
+        if moneda_codigo is not NO_CAMBIAR:
+            campos_repo["moneda_codigo"] = self._validar_moneda(moneda_codigo)
+
         if monto_base_minor is not NO_CAMBIAR or coeficiente_deuda is not NO_CAMBIAR:
             base = gasto["monto_base_minor"] if monto_base_minor is NO_CAMBIAR else monto_base_minor
             coef = gasto["coeficiente_deuda"] if coeficiente_deuda is NO_CAMBIAR else coeficiente_deuda
             if (base, coef) != (gasto["monto_base_minor"], gasto["coeficiente_deuda"]):
-                if gasto["estado"] == "saldado":
-                    raise SharedExpensesError(
-                        f"Gasto compartido id={gasto_id} is already 'saldado' — its amount and "
-                        f"coefficient can no longer be edited."
-                    )
-                pagos = self._pagos_repo.listar_por_gasto(gasto_id)
-                if pagos:
-                    raise SharedExpensesError(
-                        f"Gasto compartido id={gasto_id} has {len(pagos)} payment(s) registered — "
-                        f"its amount and coefficient can no longer be edited."
-                    )
                 if base is None or base == 0:
                     raise ValueError("monto_base_minor cannot be zero.")
                 if coef is None or not (0 < coef <= 100):
@@ -944,10 +809,9 @@ class SharedExpensesService:
                         f"coeficiente_deuda must be between 0 (exclusive) and 100 (inclusive). "
                         f"Received: {coef}."
                     )
-                nuevo_adeudado_minor = round(base * coef / 100)
                 campos_repo["monto_base_minor"] = base
                 campos_repo["coeficiente_deuda"] = coef
-                campos_repo["monto_adeudado_minor"] = nuevo_adeudado_minor
+                campos_repo["monto_adeudado_minor"] = round(base * coef / 100)
 
         if not campos_repo:
             return SharedExpensesResult(
@@ -957,14 +821,7 @@ class SharedExpensesService:
                 message=f"Gasto compartido id={gasto_id}: no fields to update.",
             )
 
-        with self._db.transaction() as conn:
-            self._gastos_repo.actualizar(gasto_id, conn=conn, **campos_repo)
-            if nuevo_adeudado_minor is not None:
-                # Sin pagos registrados (validado arriba): el pendiente es
-                # el adeudado nuevo completo, y el gasto sigue 'pendiente'.
-                self._gastos_repo.actualizar_monto_pendiente(
-                    gasto_id, nuevo_adeudado_minor, "pendiente", conn=conn,
-                )
+        self._gastos_repo.actualizar(gasto_id, **campos_repo)
 
         return SharedExpensesResult(
             success=True,
@@ -983,27 +840,11 @@ class SharedExpensesService:
         corrección temprana, CLAUDE.md §4, mismo criterio ya usado en
         DebtsService.delete_debt() / AccountsService.delete_account()).
 
-        Requiere ambos ids para validar pertenencia — mismo criterio que
-        settle_expense()/aplicar_pago(): un gasto_id que existe pero
-        pertenece a otro hogar_id se rechaza.
+        Requiere ambos ids para validar pertenencia: un gasto_id que existe
+        pero pertenece a otro hogar_id se rechaza.
 
-        Solo permitido si el gasto no tiene NINGÚN pago registrado en
-        gasto_compartido_pagos todavía (ni parcial ni el que lo saldó de
-        una) — un pago es "dependencia con estado propio generado" (ya
-        movió plata real o quedó una compensación documentada), así que
-        borrar el gasto entero lo dejaría huérfano. Si tiene pagos, se
-        rechaza con SharedExpensesError sugiriendo dejarlo como está (o,
-        si ya está saldado y se lo quiere sacar de la vista activa, no hay
-        equivalente a write_off() para gastos_compartidos hoy — settle_
-        expense() ya cumple ese rol de "cerrar sin más fricción").
-
-        A diferencia de aplicar_pago(), NO exige que el gasto esté
-        'pendiente' — un gasto 'saldado' sin ningún pago real en
-        gasto_compartido_pagos no puede darse hoy en la práctica (saldar
-        siempre pasa por aplicar_pago(), que siempre inserta una fila), pero
-        si algún día existiera un camino que lo dejara así, igual sería
-        borrable: lo que bloquea el borrado es la dependencia con estado
-        propio (los pagos), no el estado en sí.
+        Cualquier fila se puede borrar, como en `deudas` (schema v5: ninguna
+        fila depende de otra; el usuario es responsable).
 
         Args:
             gasto_id: El gasto compartido a eliminar.
@@ -1015,20 +856,11 @@ class SharedExpensesService:
         Raises:
             GastoCompartidoNotFoundError si gasto_id no existe o no
                                          pertenece a hogar_id.
-            SharedExpensesError si el gasto tiene algún pago registrado en
-                                gasto_compartido_pagos.
         """
         gasto = self._gastos_repo.obtener_por_id(gasto_id)
         if gasto is None or gasto["hogar_id"] != hogar_id:
             raise GastoCompartidoNotFoundError(
                 f"Gasto compartido id={gasto_id} not found on hogar id={hogar_id}."
-            )
-
-        pagos = self._pagos_repo.listar_por_gasto(gasto_id)
-        if pagos:
-            raise SharedExpensesError(
-                f"Gasto compartido id={gasto_id} has {len(pagos)} payment(s) registered "
-                f"in gasto_compartido_pagos — cannot be deleted. Leave it as is instead."
             )
 
         self._gastos_repo.eliminar(gasto_id)

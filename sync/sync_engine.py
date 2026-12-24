@@ -13,7 +13,10 @@ Dos tablas genéricas, una fila remota por fila local, con la fila entera en
   updated_at): las tablas privadas, con el usuario_id de la sesión.
 - `deltabalance_compartidos` (uuid, hogar_uuid, tabla, datos, created_at,
   updated_at): TABLAS_COMPARTIDAS, con el id del hogar de la fila (hogares:
-  el propio; gasto_compartido_pagos: el de su gasto).
+  el propio). Desde el schema v5 los pagos de un gasto compartido son filas
+  de gastos_compartidos (origen_tipo 'manual'): gasto_compartido_pagos ya no
+  se sincroniza — sus filas viejas en Supabase se ignoran, y cada pago
+  convertido conserva el uuid de su pago original.
 `uuid` (la clave del upsert) es el id de la fila — ya es un UUID (sección
 25), el mismo en toda computadora —, o uuid_compuesto() si la clave
 primaria es compuesta (CLAVES_SYNC: cuentas_saldos, hogar_miembros): un
@@ -112,6 +115,15 @@ la subida hasta tocar Supabase a mano.
   base del otro miembro, completa la descripción (sync/referencias.py, "El
   concepto del ORIGEN"); las filas que ya estaban en Supabase sin él las
   completa su autor en la reparación (REPARACION_CONCEPTOS).
+- FILAS RECHAZADAS (docs/DATA_MODEL_DECISIONS.md sección 42): una fila
+  bajada que falla por FK se reintenta al terminar su tabla
+  (_reintentar_postergadas()) — una tarjeta puede bajar antes que la cuenta
+  con la que se paga (cuentas.cuenta_pago_id), y sin ella tampoco entraban
+  sus compras ni sus cuotas. Una fila rechazada no frena la marca de
+  bajada, así que lo que rechazaron las versiones anteriores quedó atrás de
+  la marca y no se volvía a pedir: la primera sync completa con esta
+  versión baja TODO de nuevo, una vez por base, con last-write-wins normal
+  (clave REPARACION_RECHAZADAS de sync_estado).
 
 --- Hilos ---
 
@@ -159,7 +171,7 @@ TABLAS_PRIVADAS = [
     "brokers", "activos_financieros", "objetivos_ahorro", "movimientos_activo", "asignaciones",
 ]
 TABLAS_COMPARTIDAS = [
-     "hogares", "hogar_miembros", "gastos_compartidos", "gasto_compartido_pagos",
+     "hogares", "hogar_miembros", "gastos_compartidos",
 ]
 
 TABLA_REMOTA = "deltabalance_filas"  # las privadas
@@ -170,6 +182,7 @@ LOTE = 500
 # propia base: sincronizado_en y el trigger de updated_en).
 COLUMNAS_SIN_COMPARAR = ("sincronizado_en", "updated_en")
 MAX_ERRORES_EN_MENSAJE = 3
+ERROR_FK = "FOREIGN KEY"  # en el texto de sqlite3.IntegrityError ("FOREIGN KEY constraint failed")
 
 # Marcas dentro de `datos` (no son columnas: guardar_fila() las ignora).
 MARCA_BORRADO = "_borrado"
@@ -190,6 +203,9 @@ REPARACION_REFERENCIAS = "referencias_portables"
 # (sync/referencias.py MARCA_CONCEPTO): una base que ya hizo la reparación
 # de referencias la vuelve a correr una vez para completarlo.
 REPARACION_CONCEPTOS = "conceptos_origen"
+# Ídem, para lo que rechazaron las versiones anteriores (ver docstring del
+# módulo, FILAS RECHAZADAS): sin ella, la próxima sync completa baja todo.
+REPARACION_RECHAZADAS = "filas_rechazadas"
 # Prefijo de la clave de sync_estado que anota que esta base ya bajó una
 # tabla ENTERA (ver docstring del módulo, TABLAS NUEVAS): + nombre de la tabla.
 PREFIJO_TABLA_BAJADA = "tabla_bajada:"
@@ -595,6 +611,7 @@ class SyncEngine:
         primera = self._es_primera(repo)
         # Una vez por base (docstring, REFERENCIAS); también si falta la del concepto del origen.
         reparar = repo.estado(REPARACION_REFERENCIAS) is None or repo.estado(REPARACION_CONCEPTOS) is None
+        recuperar = repo.estado(REPARACION_RECHAZADAS) is None  # ídem, FILAS RECHAZADAS
         if primera:
             logger.debug("usuario %s: PRIMERA sincronización de esta base — se baja TODO (gana lo remoto)", usuario_id)
             desde = None  # una marca suelta no vale para una base que nunca sincronizó
@@ -613,6 +630,9 @@ class SyncEngine:
                 # remoto lo editado acá que todavía no subió.
                 desde = EPOCA
                 logger.debug("usuario %s: sin marca de esta base — se baja TODO (last-write-wins)", usuario_id)
+            elif recuperar:
+                desde = EPOCA
+                logger.debug("usuario %s: se baja TODO una vez, para recuperar filas rechazadas antes", usuario_id)
             else:
                 logger.debug("usuario %s: se bajan los cambios posteriores a %s", usuario_id, desde)
             self._subir_tablas(repo, TABLAS_SINCRONIZADAS, usuario_id, c)
@@ -631,6 +651,9 @@ class SyncEngine:
             # (_debe_aplicarse() saltea lo que ya está igual).
             logger.debug("usuario %s: bajada incompleta — la marca de bajada no se mueve", usuario_id)
             return
+        if recuperar:
+            with repo.escritura_sync() as conn:
+                repo.guardar_estado(conn, REPARACION_RECHAZADAS, _ahora_local())
         # Al final, recién con todo bajado: si algo falla antes, la excepción
         # salta esta línea y la próxima vuelve a bajar desde la marca anterior.
         self._marcas.escribir(clave_marca, max(filter(None, [desde, c.ultimo_updated_at]), default=EPOCA))
@@ -838,9 +861,6 @@ class SyncEngine:
         """El id del hogar de una fila compartida (None si no se encuentra)."""
         if tabla == "hogares":
             return fila.get("id")
-        if tabla == "gasto_compartido_pagos":
-            gasto = repo.fila("gastos_compartidos", str(fila.get("gasto_compartido_id")))
-            return gasto.get("hogar_id") if gasto is not None else None
         return fila.get("hogar_id")
 
     def _remotos_por_uuid(self, tabla: str, usuario_id: str, uuids: list[str]) -> dict[str, dict]:
@@ -888,9 +908,11 @@ class SyncEngine:
         """
         Baja las filas de una tabla escritas después de `desde` (None =
         todas) y las inserta o actualiza acá. Los borrados se guardan para
-        el final (_aplicar_borrados()). Devuelve cuántas filas cambió.
+        el final (_aplicar_borrados()), y las que fallan por FK se
+        reintentan al terminar la tabla. Devuelve cuántas filas cambió.
         """
         bajadas = insertadas = 0
+        postergadas: list[dict] = []
         remotas = list(self._filas_remotas(tabla, usuario_id, desde))
         for lote in _lotes(remotas, LOTE):
             with repo.escritura_sync() as conn:
@@ -903,16 +925,45 @@ class SyncEngine:
                         c.borrados.append((tabla, remota))
                         continue
                     existia = repo.fila(tabla, remota["clave_local"]) is not None  # solo para el log
-                    if self._debe_aplicarse(repo, tabla, remota, c, primera) and self._aplicar(repo, conn, tabla, remota, c):
+                    if self._debe_aplicarse(repo, tabla, remota, c, primera) and self._aplicar(
+                        repo, conn, tabla, remota, c, postergadas,
+                    ):
                         bajadas += 1
                         insertadas += 0 if existia else 1
-        borradas =sum(1 for t, _ in c.borrados if t == tabla)
+        recuperadas = self._reintentar_postergadas(repo, tabla, postergadas, c)
+        bajadas += recuperadas
+        insertadas += recuperadas
+        borradas = sum(1 for t, _ in c.borrados if t == tabla)
         logger.debug(
             "%s: %d fila(s) en Supabase → %d insertada(s), %d actualizada(s)%s",
             tabla, len(remotas), insertadas, bajadas - insertadas,
             f", {borradas} borrado(s) a aplicar" if borradas else "",
         )
         return bajadas
+
+    def _reintentar_postergadas(
+        self, repo: SyncRepository, tabla: str, postergadas: list[dict], c: _Contadores,
+    ) -> int:
+        """
+        Vuelve a aplicar las filas que fallaron por FK, ahora que su tabla
+        bajó entera (ver docstring del módulo, FILAS RECHAZADAS). Repite
+        mientras alguna entre — puede haber cadenas —; las que quedan se
+        cuentan como error. Devuelve cuántas entraron.
+        """
+        recuperadas = 0
+        while postergadas:
+            siguen: list[dict] = []
+            with repo.escritura_sync() as conn:
+                for remota in postergadas:
+                    if self._aplicar(repo, conn, tabla, remota, c, siguen):
+                        recuperadas += 1
+            if len(siguen) == len(postergadas):
+                with repo.escritura_sync() as conn:
+                    for remota in siguen:
+                        self._aplicar(repo, conn, tabla, remota, c)  # sin lista: registra el error
+                break
+            postergadas = siguen
+        return recuperadas
 
     def _aplicar_borrados(self, repo: SyncRepository, c: _Contadores, primera: bool = False) -> None:
         """Los borrados bajados, de hijos a padres (al revés de TABLAS_SINCRONIZADAS)."""
@@ -954,12 +1005,16 @@ class SyncEngine:
             for columna, valor in remota["datos"].items() if columna not in COLUMNAS_SIN_COMPARAR
         )
 
-    def _aplicar(self, repo: SyncRepository, conn: sqlite3.Connection, tabla: str, remota: dict, c: _Contadores) -> bool:
+    def _aplicar(
+        self, repo: SyncRepository, conn: sqlite3.Connection, tabla: str, remota: dict, c: _Contadores,
+        postergadas: Optional[list[dict]] = None,
+    ) -> bool:
         """
         Escribe acá la versión remota (o la borra), con sus FK a filas
         privadas de otro miembro traducidas a esta base (sync/referencias.py).
         False si no se pudo (una referencia sin traducir, otra FK…): se
-        cuenta como error.
+        cuenta como error, salvo que falle por FK y haya `postergadas`: ahí
+        se agrega a esa lista, para reintentarla.
         """
         clave = remota["clave_local"]
         if clave is None:
@@ -978,7 +1033,10 @@ class SyncEngine:
                     return False
                 repo.guardar_fila(conn, tabla, datos, _ahora_local())
         except sqlite3.Error as err:
-            c.error(f"{tabla} {clave}: {err}")
+            if postergadas is not None and isinstance(err, sqlite3.IntegrityError) and ERROR_FK in str(err):
+                postergadas.append(remota)
+            else:
+                c.error(f"{tabla} {clave}: {err}")
             return False
         repo.quitar_cambio(conn, tabla, clave)
         return True

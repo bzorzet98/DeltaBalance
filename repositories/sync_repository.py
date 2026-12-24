@@ -230,11 +230,6 @@ class SyncRepository:
             return fila.get("codigo_invitacion")
         if tabla in ("hogar_miembros", "gastos_compartidos"):
             hogar_id = fila.get("hogar_id")
-        elif tabla == "gasto_compartido_pagos":
-            gasto = self._db.conn.execute(
-                "SELECT hogar_id FROM gastos_compartidos WHERE id = ?;", (fila.get("gasto_compartido_id"),),
-            ).fetchone()
-            hogar_id = gasto["hogar_id"] if gasto is not None else None
         if hogar_id is None:
             return None
         hogar = self._db.conn.execute("SELECT codigo_invitacion FROM hogares WHERE id = ?;", (hogar_id,)).fetchone()
